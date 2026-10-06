@@ -1,7 +1,7 @@
 ---
 type: reference
 project: omi-firmware
-updated: 2026-09-27
+updated: 2026-10-06
 ---
 
 # Pendant fleet inventory
@@ -59,6 +59,7 @@ image version 0.0.0+0 for every build.
 
 | Version | Source | App unsigned `zephyr.bin` sha256 | App MCUboot image hash (SHA-256 TLV) | Deployed signed .bin sha256 | Partition layout |
 |---|---|---|---|---|---|
+| 3.0.23 | fix/auto-phy-1m (`CONFIG_BT_AUTO_PHY_UPDATE=n`, DIS bump only) | 3dfa07641822c192ebfe99440952c2ae4903132ba88f8382ee9d35c5fe8402aa | 1c63ed69ae23398d5586050fac9ee15a14d1eaff69d92ae0bc49c200872b6506 | not deployed yet (built signed .bin 8c32100e59b984c5bca86c3fe33bf0044e19b153360748266eb06a11d6d0c3ba, retained in `dfu_images/3.0.23/`) | A (pinned) |
 | 3.0.22 | ws/F1-fleet-dfu (see git log) | 4b192c2f172c49c58e7e8e22ab595fee0684e883a475c114cb93b3a0eed87492 | 5b9b276cc504cd58775d6782cf596ee7246b49f44c631949169fadd88f3ea2a5 | b0bae1df7f2672b5b07ad88486161e2c627816abcc240c84e19c3e99d528e542 | A (pinned) |
 | 3.0.21 (09-21) | e7de9bde44 | 6bb9a8db16b5f0bf5ab1bdee458f4a740e28ba5acdd794ce729ce676ace37c6d (reproduced byte-for-byte) | 3f6aaa68267a189e58af8c2b7aea7e2dda8eb844d5e2b31ee8366a3d3046a24c | 1eebeed92d618bac48fe6c40216dcd5531e3e022f66b371a26ca1e1940d825b0 | A |
 | 3.0.21 (09-14) | unknown | -- | e2321211ce509877ac6b76d2e0dbd145fcfde416905872db4ba728691bd62c0e | db6a9c4e62d11879c179f8aea2fd9f5ee36be59e4a05547e00fba44c3db35ae7 | B |
@@ -130,6 +131,41 @@ CCC state are not persisted (`CONFIG_BT_SETTINGS` is off), so they live in RAM a
 on either. `omi/firmware/omi/pm_static.yml` now freezes layout A, the one the most recent
 DFU installed. A pendant still on a layout-B build (for example the 09-14 image) switches to A
 once when it takes 3.0.22.
+
+## PHY policy (3.0.23)
+
+The link is meant to run on the 1M PHY (about 3 dB better sensitivity than 2M; 16 kbps Opus
+does not need 2M). The relay requests 1M in `initialize()`, and `update_phy()` in `transport.c`
+requests 1M 300 ms after connect. The net-core `CONFIG_BT_CTLR_PHY_2M=n` never ran (see
+"Network core"), so the factory controller still supports 2M. Up to 3.0.22 the app core also had
+`CONFIG_BT_AUTO_PHY_UPDATE=y`. With that set, the Zephyr host's
+`perform_auto_initiated_procedures` requests 2M on every connection, racing the 1M requests.
+When the pendant's last preference is 2M-only, the phone's 1M request has no common PHY, so the
+link stays on 2M.
+
+Relay telemetry through 2026-10-06 (`diagnostics.db`): 168 of 249 connect sessions ran on 2M.
+Grouped by RSSI band, link drops per connected hour on 1M vs 2M were:
+
+| RSSI band | 1M | 2M |
+|---|---|---|
+| better than -85 dBm | 0.28 | 0.51 |
+| -85 to -90 dBm | 0.13 | 0.53 |
+| -90 to -95 dBm | 0.57 | 1.19 |
+| -95 dBm or worse | 1.86 | 4.67 |
+
+The operator-visible outage on 2026-10-06 at 04:40-04:41 AM ET was in the -95 dBm-or-worse band.
+3.0.23 turns auto PHY update off. In the 3.0.23 image `bt_le_set_phy` is called only from
+`bt_conn_le_phy_update`; in 3.0.22 it was also called from `perform_auto_initiated_procedures`.
+`phy_policy_test.sh` guards both the config and the retained release image. Apart from the
+signing-key path, the app `.config` differs from 3.0.22 only in `AUTO_PHY_UPDATE` and the DIS
+string. The partitions and the net-core image are identical, and two pristine builds produced
+the same unsigned app image.
+
+Proof after the DFU, still owed: the relay reports DIS `3.0.23`, and `ble.link_params` shows
+`tx_phy`/`rx_phy` = 1M on every reconnect over a soak. If 2M still appears, the phone side is
+also starting PHY updates. The pending D-3803 `transport.c` refcount fixes were kept out on
+purpose: the update cannot be undone over the air if it breaks Bluetooth, so this image changes
+as little as possible.
 
 ## Network core
 
