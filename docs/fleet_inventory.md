@@ -51,6 +51,20 @@ network-core image the pendant shipped or was last flashed with over J-Link is s
   proof (see "Heartbeat after a bonded reconnect (F1 fix)" below) is still owed and has not been shown anywhere yet. A3 later observed heartbeats after
   unbonded reconnects with an explicit re-subscribe. DFU success does not prove link quality.
 
+### 3.0.23 DFU (2026-10-06)
+
+- EB:D8:FA:1D:DF:0F now runs 3.0.23 (see "PHY policy (3.0.23)"). Started at 05:12:58 AM ET in an operator
+  idle window (no speech since 04:55, mic in AAD sleep) at -94 dBm, battery 41 %, `dfu_state=idle`, under a
+  10-minute gateway `pendant` maintenance lease. The pre-DFU consult said not to flash while the operator was
+  actively using the pendant.
+- `deploy_dfu.sh dfu_images/3.0.23/app_3.0.23_zephyr.signed.bin`: image hash `1c63ed69...` and RSA-PSS
+  verified, gateway record `b0025d79bce3412f` `complete` (upload 05:12:59-05:13:15, reset 05:13:15).
+- Relay `ble.connected` at 05:13:38 AM ET reported `fw_version` 3.0.23. `ble.link_params` reported
+  `tx_phy`/`rx_phy` 1M on that connection, and audio streamed at 05:13:42. Voice was down for about 27 s.
+  The first snapshot after boot read battery 100 %; the next ones read 42-43 %.
+- No reconnect happened in the first 5 minutes, so "1M on every reconnect" is still owed. It needs a soak
+  over the nightly drop rate, compared with the per-band table in "PHY policy (3.0.23)".
+
 ## Builds
 
 All builds: NCS v2.9.0, toolchain `b77d8c1312`, sysbuild, board `omi/nrf5340/cpuapp`,
@@ -59,7 +73,7 @@ image version 0.0.0+0 for every build.
 
 | Version | Source | App unsigned `zephyr.bin` sha256 | App MCUboot image hash (SHA-256 TLV) | Deployed signed .bin sha256 | Partition layout |
 |---|---|---|---|---|---|
-| 3.0.23 | fix/auto-phy-1m (`CONFIG_BT_AUTO_PHY_UPDATE=n`, DIS bump only) | 3dfa07641822c192ebfe99440952c2ae4903132ba88f8382ee9d35c5fe8402aa | 1c63ed69ae23398d5586050fac9ee15a14d1eaff69d92ae0bc49c200872b6506 | not deployed yet (built signed .bin 8c32100e59b984c5bca86c3fe33bf0044e19b153360748266eb06a11d6d0c3ba, retained in `dfu_images/3.0.23/`) | A (pinned) |
+| 3.0.23 | fix/auto-phy-1m (`CONFIG_BT_AUTO_PHY_UPDATE=n`, DIS bump only) | 3dfa07641822c192ebfe99440952c2ae4903132ba88f8382ee9d35c5fe8402aa | 1c63ed69ae23398d5586050fac9ee15a14d1eaff69d92ae0bc49c200872b6506 | 8c32100e59b984c5bca86c3fe33bf0044e19b153360748266eb06a11d6d0c3ba (EB:D8, 2026-10-06, gateway record `b0025d79bce3412f`; retained in `dfu_images/3.0.23/`) | A (pinned) |
 | 3.0.22 | ws/F1-fleet-dfu (see git log) | 4b192c2f172c49c58e7e8e22ab595fee0684e883a475c114cb93b3a0eed87492 | 5b9b276cc504cd58775d6782cf596ee7246b49f44c631949169fadd88f3ea2a5 | b0bae1df7f2672b5b07ad88486161e2c627816abcc240c84e19c3e99d528e542 | A (pinned) |
 | 3.0.21 (09-21) | e7de9bde44 | 6bb9a8db16b5f0bf5ab1bdee458f4a740e28ba5acdd794ce729ce676ace37c6d (reproduced byte-for-byte) | 3f6aaa68267a189e58af8c2b7aea7e2dda8eb844d5e2b31ee8366a3d3046a24c | 1eebeed92d618bac48fe6c40216dcd5531e3e022f66b371a26ca1e1940d825b0 | A |
 | 3.0.21 (09-14) | unknown | -- | e2321211ce509877ac6b76d2e0dbd145fcfde416905872db4ba728691bd62c0e | db6a9c4e62d11879c179f8aea2fd9f5ee36be59e4a05547e00fba44c3db35ae7 | B |
@@ -161,8 +175,8 @@ signing-key path, the app `.config` differs from 3.0.22 only in `AUTO_PHY_UPDATE
 string. The partitions and the net-core image are identical, and two pristine builds produced
 the same unsigned app image.
 
-Proof after the DFU, still owed: the relay reports DIS `3.0.23`, and `ble.link_params` shows
-`tx_phy`/`rx_phy` = 1M on every reconnect over a soak. If 2M still appears, the phone side is
+After the DFU (see "3.0.23 DFU"), the relay reported DIS `3.0.23` and 1M on the first connection.
+Still owed: `ble.link_params` showing `tx_phy`/`rx_phy` = 1M on every reconnect over a soak. If 2M still appears, the phone side is
 also starting PHY updates. The pending D-3803 `transport.c` refcount fixes were kept out on
 purpose: the update cannot be undone over the air if it breaks Bluetooth, so this image changes
 as little as possible.
