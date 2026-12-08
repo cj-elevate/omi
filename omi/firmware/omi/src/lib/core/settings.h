@@ -94,4 +94,16 @@ int app_settings_get_lsm6dsl_time_base(uint64_t *epoch_s, uint32_t *imu_timestam
 
 int app_settings_factory_reset(void);
 
+/**
+ * @brief Boot strikes saved for firmware image [fw] (link_policy.h); 0 when the saved
+ * record belongs to another image or none exists.
+ */
+uint8_t app_settings_get_link_strikes(const char *fw);
+
+/**
+ * @brief Save the boot strike count of firmware image [fw].
+ * @return 0 on success, negative errno otherwise.
+ */
+int app_settings_save_link_strikes(const char *fw, uint8_t strikes);
+
 #endif // SETTINGS_H

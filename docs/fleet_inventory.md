@@ -1,7 +1,7 @@
 ---
 type: reference
 project: omi-firmware
-updated: 2026-10-06
+updated: 2026-12-07
 ---
 
 # Pendant fleet inventory
@@ -180,6 +180,41 @@ Still owed: `ble.link_params` showing `tx_phy`/`rx_phy` = 1M on every reconnect 
 also starting PHY updates. The pending D-3803 `transport.c` refcount fixes were kept out on
 purpose: the update cannot be undone over the air if it breaks Bluetooth, so this image changes
 as little as possible.
+
+## Link policy (3.0.24)
+
+Every pendant drop is a supervision timeout (HCI reason 8) at the edge of sensitivity, and a drop costs about a minute
+of recovery (voice-gateway `docs/ble_link_diagnosis.md`). Up to 3.0.23 the link ran a 4-5 s supervision timeout:
+`update_conn_params()` hard-coded 400 and the relay's `requestConnectionPriority(HIGH)` (5 s) sometimes landed last.
+3.0.24 (app core only, built 2026-12-07 with NCS v2.9.0, `dfu_images/3.0.24/`, signed sha256 in `SHA256SUMS`) changes:
+
+- Supervision timeout 20 s: `CONFIG_BT_PERIPHERAL_PREF_TIMEOUT=2000` is the one source for the GAP PPCP value,
+  `update_conn_params()` and the re-assert (no second literal).
+- Re-assert: when a parameter update leaves the timeout below target or the interval above the preferred maximum,
+  a debounced (2 s) system-workqueue job re-requests the preferred parameters, at most 4 times per connection. The
+  pure decisions live in `src/lib/core/link_policy.h`. Relay 2.11.1 requests HIGH priority only for firmware below
+  3.0.24 (or an unread DIS string), so the phone no longer overwrites the pendant's request.
+- TX power, read-only: 8 s after connect, HCI Read Transmit Power Level and the Zephyr VS Read TX Power (answers only
+  when the net core has dynamic TX power control). No TX power write in this image.
+- Telemetry v2 (20 bytes): byte 18 is the connection TX power in dBm (int8, 127 = unknown), byte 19 the radio flags
+  (bit0 TX power read, bit1 dynamic control live, bit3 link safe mode, bit4 supervision at target, bit5 strike save
+  failed). v1 parsers read the 18-byte prefix.
+- Boot-strike link safe mode (no J-Link is attached, and MCUboot cannot revert): every boot of this image counts a
+  strike (settings key `omi/link_strikes`, tagged with the DIS string) that 5 minutes of uptime clears. After 3 boots
+  that each ended within 5 minutes, that boot runs the 3.0.23 link behaviour (4 s, the old re-request rule, no TX power
+  read) and reports bit3; the choice is latched at boot. A safe-mode boot that lasts 5 minutes leaves 2 strikes, so the
+  next boot tries the link policy once more, and one more short boot returns to safe mode. Short power cycles and
+  brown-outs count too, so bit3 can also mean three quick restarts (it then costs one boot, not the image's life). A
+  failed strike save sets bit5 (safe mode cannot engage while saves fail). Limits: the 5 minutes run from boot, not from
+  a connection, so a crash on a connection that starts later is not counted; a crash before `transport_start()` or in
+  code both modes share is not mitigated.
+- The two link-policy works (re-assert, TX power read) act on their own connection reference, taken at connect; disconnect
+  cancels them and waits for a running handler before dropping it, so a handler never touches a released connection or a
+  newer peer. The older MTU-recheck and heartbeat works still read `current_connection` (unchanged).
+
+Guards: `./link_policy_test.sh --release dfu_images/3.0.24` (host-compiled policy unit test, Kconfig/source agreement,
+retained image checks) and `RELEASE_DIR=dfu_images/3.0.24 ./phy_policy_test.sh`. The DFU record is added here after
+the OTA.
 
 ## Network core
 

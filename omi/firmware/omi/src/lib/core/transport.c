@@ -8,6 +8,7 @@
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/hci.h>
+#include <zephyr/bluetooth/hci_vs.h>
 #include <zephyr/bluetooth/l2cap.h>
 #include <zephyr/bluetooth/services/bas.h>
 #include <zephyr/bluetooth/uuid.h>
@@ -18,6 +19,7 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/settings/settings.h>
 #include <zephyr/sys/atomic.h>
+#include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/reboot.h>
 #include <zephyr/sys/ring_buffer.h>
 
@@ -26,6 +28,7 @@
 #include "config.h"
 #include "features.h"
 #include "haptic.h"
+#include "link_policy.h"
 #include "mic.h"
 #ifdef CONFIG_OMI_ENABLE_MONITOR
 #include "monitor.h"
@@ -56,6 +59,24 @@ static atomic_t pusher_stop_flag;
 struct bt_conn *current_connection = NULL;
 uint16_t current_mtu = 0;
 uint16_t current_package_index = 0;
+
+/* Link policy state (link_policy.h). link_safe_mode is set once in transport_start() before
+ * Bluetooth starts; the atomics are written on the BT RX thread and the system workqueue. */
+static bool link_safe_mode;
+static volatile bool link_strikes_unsaved; /* set on the main thread or the system workqueue, read by telemetry */
+/* The connection the link-policy works act on: a reference taken in _transport_connected and dropped by
+ * link_works_release(), which first waits for a running handler. A handler never sees a released
+ * connection or a newer peer. Only atomic_ptr_* touches it: a disconnect (BT RX thread) and a
+ * transport_off() (system workqueue) can release at the same time, and the swap in
+ * link_works_release() gives the reference to exactly one of them. */
+static atomic_ptr_t link_work_conn = ATOMIC_PTR_INIT(NULL);
+/* Set by transport_off() before it releases the link works, never cleared (power-off follows): from then on
+ * no link work is scheduled or acts, and a connect that publishes after that release drops its reference. */
+static atomic_t link_works_stopped = ATOMIC_INIT(0);
+static atomic_t link_reasserts_used = ATOMIC_INIT(0);
+static atomic_t link_supervision_ok = ATOMIC_INIT(0);
+static atomic_t link_tx_power_flags = ATOMIC_INIT(0);
+static atomic_t link_tx_power_dbm = ATOMIC_INIT(LINK_POLICY_TX_POWER_UNKNOWN);
 
 static ssize_t audio_data_write_handler(struct bt_conn *conn,
                                         const struct bt_gatt_attr *attr,
@@ -115,6 +136,17 @@ static void update_phy(struct bt_conn *conn);
 static void update_data_length(struct bt_conn *conn);
 static void update_mtu(struct bt_conn *conn);
 static void update_conn_params(struct bt_conn *conn);
+static uint16_t link_target_timeout(void);
+static void param_reassert_work_handler(struct k_work *work);
+static void tx_power_work_handler(struct k_work *work);
+static void link_works_release(void);
+static void link_strikes_clear_work_handler(struct k_work *work);
+K_WORK_DELAYABLE_DEFINE(param_reassert_work, param_reassert_work_handler);
+K_WORK_DELAYABLE_DEFINE(tx_power_work, tx_power_work_handler);
+K_WORK_DELAYABLE_DEFINE(link_strikes_clear_work, link_strikes_clear_work_handler);
+/* After the host's deferred conn-param update (CONFIG_BT_CONN_PARAM_UPDATE_TIMEOUT, 5 s) and the
+ * PHY / data length / MTU requests, so the TX power read never overlaps them. */
+#define TX_POWER_READ_DELAY_MS 8000
 static void schedule_mtu_recheck(void);
 static void mtu_recheck_work_handler(struct k_work *work);
 static void exchange_func(struct bt_conn *conn, uint8_t att_err, struct bt_gatt_exchange_params *params);
@@ -431,8 +463,10 @@ static void audio_ccc_config_changed_handler(const struct bt_gatt_attr *attr, ui
 static bool telemetry_subscribed = false;
 static atomic_t last_audio_tx_uptime_ms = ATOMIC_INIT(0);
 
-#define TELEMETRY_PAYLOAD_SIZE 18
-#define TELEMETRY_VERSION 1
+/* v2 = the 18-byte v1 record + byte 18 TX power (int8 dBm) + byte 19 radio flags
+ * (link_policy.h); 20 bytes still fit one notification at the default ATT MTU of 23. */
+#define TELEMETRY_PAYLOAD_SIZE 20
+#define TELEMETRY_VERSION 2
 
 #define TELEMETRY_FLAG_AAD_ASLEEP   (1 << 0)
 #define TELEMETRY_FLAG_CONNECTED    (1 << 1)
@@ -496,6 +530,19 @@ static void send_telemetry(struct bt_conn *conn)
 
     uint32_t uptime_s = (uint32_t)(k_uptime_get() / 1000);
     memcpy(&payload[14], &uptime_s, 4);
+
+    uint8_t radio_flags = (uint8_t)atomic_get(&link_tx_power_flags);
+    if (link_safe_mode) {
+        radio_flags |= LINK_RADIO_FLAG_SAFE_MODE;
+    }
+    if (atomic_get(&link_supervision_ok)) {
+        radio_flags |= LINK_RADIO_FLAG_SUPERVISION_OK;
+    }
+    if (link_strikes_unsaved) {
+        radio_flags |= LINK_RADIO_FLAG_STRIKES_UNSAVED;
+    }
+    link_policy_pack_radio(&payload[18], (radio_flags & LINK_RADIO_FLAG_TX_POWER_READ) != 0,
+                           (int8_t)atomic_get(&link_tx_power_dbm), radio_flags);
 
     int err = bt_gatt_notify(conn, &audio_service.attrs[TELEMETRY_ATTR_INDEX],
                              payload, TELEMETRY_PAYLOAD_SIZE);
@@ -847,6 +894,16 @@ static void _transport_connected(struct bt_conn *conn, uint8_t err)
     }
 
     LOG_INF("bluetooth activated");
+    link_works_release(); /* no-op unless a disconnect was missed */
+    struct bt_conn *stale_work_conn = atomic_ptr_set(&link_work_conn, bt_conn_ref(conn));
+    if (stale_work_conn != NULL) {
+        /* Not expected: only this callback sets it, right after the release. Drop it, never leak. */
+        LOG_ERR("Link works: stale connection reference dropped at connect");
+        bt_conn_unref(stale_work_conn);
+    }
+    if (atomic_get(&link_works_stopped)) {
+        link_works_release(); /* transport_off() ran between the release above and the publish */
+    }
     current_connection = bt_conn_ref(conn);
     uint16_t mtu = bt_gatt_get_mtu(conn);
     current_mtu = mtu;
@@ -868,6 +925,10 @@ static void _transport_connected(struct bt_conn *conn, uint8_t err)
             supervision_timeout);
     LOG_INF("Initial MTU: %u", mtu);
     mtu_recheck_attempts = 0;
+    atomic_set(&link_reasserts_used, 0);
+    atomic_set(&link_supervision_ok, info.le.timeout >= link_target_timeout());
+    atomic_set(&link_tx_power_flags, 0);
+    atomic_set(&link_tx_power_dbm, LINK_POLICY_TX_POWER_UNKNOWN);
 
     // Request aggressive connection params for higher BLE sync throughput.
     update_conn_params(current_connection);
@@ -885,6 +946,10 @@ static void _transport_connected(struct bt_conn *conn, uint8_t err)
     schedule_mtu_recheck();
 
     is_connected = true;
+
+    if (!link_safe_mode && !atomic_get(&link_works_stopped)) {
+        k_work_reschedule(&tx_power_work, K_MSEC(TX_POWER_READ_DELAY_MS));
+    }
 
     restore_telemetry_ccc(current_connection);
 
@@ -914,6 +979,7 @@ static void _transport_disconnected(struct bt_conn *conn, uint8_t err)
 {
     k_work_cancel_delayable(&mtu_recheck_work);
     k_work_cancel_delayable(&heartbeat_work);
+    link_works_release();
     mtu_recheck_attempts = 0;
     telemetry_subscribed = false;
 
@@ -968,9 +1034,26 @@ static void _le_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t 
             latency,
             supervision_timeout);
 
-    if (interval > 24) {
-        LOG_WRN("Connection interval still high (%u units). Re-requesting preferred params.", interval);
-        update_conn_params(conn);
+    uint16_t target = link_target_timeout();
+    atomic_set(&link_supervision_ok, timeout >= target);
+
+    if (link_safe_mode) {
+        /* 3.0.23 behaviour */
+        if (interval > LINK_POLICY_LEGACY_MAX_INTERVAL) {
+            LOG_WRN("Connection interval still high (%u units). Re-requesting preferred params.", interval);
+            update_conn_params(conn);
+        }
+        return;
+    }
+
+    /* The central applies whichever request lands last (its own service-discovery params, the
+     * relay's priority request): re-assert ours once the churn settles, a few times at most. */
+    if (!atomic_get(&link_works_stopped) &&
+        link_policy_needs_reassert(interval, timeout, target, CONFIG_BT_PERIPHERAL_PREF_MAX_INT) &&
+        link_policy_reassert_allowed((uint8_t)atomic_get(&link_reasserts_used))) {
+        LOG_INF("Conn params miss preference (interval %u, timeout %u); re-assert in %d ms",
+                interval, timeout, LINK_POLICY_REASSERT_DELAY_MS);
+        k_work_reschedule(&param_reassert_work, K_MSEC(LINK_POLICY_REASSERT_DELAY_MS));
     }
 }
 
@@ -1024,17 +1107,31 @@ static struct bt_conn_cb _callback_references = {
 #define CONN_PARAM_RETRY_COUNT 3
 #define CONN_PARAM_RETRY_DELAY_MS 300
 
+/* Supervision timeout the pendant asks for: CONFIG_BT_PERIPHERAL_PREF_TIMEOUT (also the GAP
+ * PPCP value), or the 3.0.23 value in link safe mode. */
+static uint16_t link_target_timeout(void)
+{
+    return link_safe_mode ? LINK_POLICY_LEGACY_TIMEOUT_10MS : CONFIG_BT_PERIPHERAL_PREF_TIMEOUT;
+}
+
+static struct bt_le_conn_param link_preferred_params(void)
+{
+    const struct bt_le_conn_param param = {
+        .interval_min = CONFIG_BT_PERIPHERAL_PREF_MIN_INT,
+        .interval_max = CONFIG_BT_PERIPHERAL_PREF_MAX_INT,
+        .latency = CONFIG_BT_PERIPHERAL_PREF_LATENCY,
+        .timeout = link_target_timeout(),
+    };
+    return param;
+}
+
 static void update_conn_params(struct bt_conn *conn)
 {
     int err = 0;
-    const struct bt_le_conn_param preferred_param = {
-        .interval_min = 6,
-        .interval_max = 12,
-        .latency = 0,
-        .timeout = 400,
-    };
+    const struct bt_le_conn_param preferred_param = link_preferred_params();
 
-    LOG_INF("Requesting conn params update (7.5-15ms, latency 0)...");
+    LOG_INF("Requesting conn params update (7.5-15ms, latency 0, timeout %u ms)...",
+            preferred_param.timeout * 10);
     for (int attempt = 1; attempt <= CONN_PARAM_RETRY_COUNT; attempt++) {
         err = bt_conn_le_param_update(conn, &preferred_param);
         if (!err) {
@@ -1048,6 +1145,158 @@ static void update_conn_params(struct bt_conn *conn)
     }
 
     LOG_WRN("bt_conn_le_param_update() still failed after retries (last err %d)", err);
+}
+
+/* Cancel the link-policy works, waiting for a running handler, then drop their connection
+ * reference. Called from the connect / disconnect callbacks (BT RX thread) and transport_off(),
+ * whose two callers both run on the system workqueue (control_action_work for the control
+ * power-off, broadcast_battery_level's critical-battery shutdown). The handlers run on the system
+ * workqueue and never wait on the BT RX thread, so the wait cannot deadlock; called on the system
+ * workqueue itself, neither handler can be running, so it returns at once. Only the BT RX thread
+ * schedules the works and no handler reschedules itself, so nothing starts a handler between the
+ * cancel and the clear. A disconnect and a transport_off() may run this at the same time: the
+ * atomic clear hands the reference to exactly one of them, so it is dropped once.
+ * Never call it from a link-policy handler (cancel_sync would wait for itself). */
+static void link_works_release(void)
+{
+    struct k_work_sync sync;
+    struct bt_conn *conn;
+
+    (void)k_work_cancel_delayable_sync(&param_reassert_work, &sync);
+    (void)k_work_cancel_delayable_sync(&tx_power_work, &sync);
+    conn = atomic_ptr_clear(&link_work_conn);
+    if (conn != NULL) {
+        bt_conn_unref(conn);
+    }
+}
+
+/* System workqueue: one re-assert request when the live params still miss the preference. */
+static void param_reassert_work_handler(struct k_work *work)
+{
+    ARG_UNUSED(work);
+
+    struct bt_conn *conn = atomic_ptr_get(&link_work_conn); /* held until link_works_release() has waited for us */
+    struct bt_conn_info info;
+
+    if (!conn || link_safe_mode || atomic_get(&link_works_stopped)) {
+        return;
+    }
+
+    if (bt_conn_get_info(conn, &info) == 0 &&
+        link_policy_needs_reassert(info.le.interval, info.le.timeout, link_target_timeout(),
+                                   CONFIG_BT_PERIPHERAL_PREF_MAX_INT) &&
+        link_policy_reassert_allowed((uint8_t)atomic_get(&link_reasserts_used))) {
+        const struct bt_le_conn_param param = link_preferred_params();
+        atomic_val_t used = atomic_inc(&link_reasserts_used) + 1;
+        int err = bt_conn_le_param_update(conn, &param);
+
+        LOG_INF("Conn params re-assert %d/%d (was interval %u, timeout %u): err %d",
+                (int)used, LINK_POLICY_REASSERT_MAX, info.le.interval, info.le.timeout, err);
+    }
+}
+
+/* Zephyr VS Read TX Power: answers only when the net core has dynamic TX power control;
+ * any other controller answers Unknown Command (an error here, never a fault). */
+static int read_vs_tx_power(uint16_t handle, int8_t *dbm)
+{
+    struct bt_hci_cp_vs_read_tx_power_level *cp;
+    struct bt_hci_rp_vs_read_tx_power_level *rp;
+    struct net_buf *buf;
+    struct net_buf *rsp = NULL;
+    int err;
+
+    buf = bt_hci_cmd_create(BT_HCI_OP_VS_READ_TX_POWER_LEVEL, sizeof(*cp));
+    if (!buf) {
+        return -ENOBUFS;
+    }
+    cp = net_buf_add(buf, sizeof(*cp));
+    cp->handle_type = BT_HCI_VS_LL_HANDLE_TYPE_CONN;
+    cp->handle = sys_cpu_to_le16(handle);
+
+    err = bt_hci_cmd_send_sync(BT_HCI_OP_VS_READ_TX_POWER_LEVEL, buf, &rsp);
+    if (err) {
+        return err;
+    }
+    if (!rsp || rsp->len < sizeof(*rp)) {
+        if (rsp) {
+            net_buf_unref(rsp);
+        }
+        return -EIO;
+    }
+    rp = (void *)rsp->data;
+    *dbm = rp->tx_power_level;
+    net_buf_unref(rsp);
+    return 0;
+}
+
+/* System workqueue, once per connection: read the connection TX power (read-only; no write). */
+static void tx_power_work_handler(struct k_work *work)
+{
+    ARG_UNUSED(work);
+
+    struct bt_conn *conn = atomic_ptr_get(&link_work_conn); /* held until link_works_release() has waited for us */
+    struct bt_conn_le_tx_power tx = {.phy = 0};
+    uint16_t handle;
+    int8_t vs_dbm = 0;
+    uint8_t flags = 0;
+    int err;
+
+    if (!conn || link_safe_mode || atomic_get(&link_works_stopped)) {
+        return;
+    }
+
+    err = bt_conn_le_get_tx_power_level(conn, &tx);
+    if (!err) {
+        flags |= LINK_RADIO_FLAG_TX_POWER_READ;
+        atomic_set(&link_tx_power_dbm, tx.current_level);
+        LOG_INF("TX power: current %d dBm, max %d dBm", tx.current_level, tx.max_level);
+    } else {
+        LOG_WRN("TX power read failed (err %d)", err);
+    }
+
+    err = bt_hci_get_conn_handle(conn, &handle);
+    if (!err) {
+        err = read_vs_tx_power(handle, &vs_dbm);
+    }
+    if (!err) {
+        flags |= LINK_RADIO_FLAG_TX_POWER_DYN;
+        LOG_INF("TX power dynamic control live (VS read %d dBm)", vs_dbm);
+    } else {
+        LOG_INF("TX power dynamic control not available (err %d)", err);
+    }
+
+    atomic_set(&link_tx_power_flags, flags);
+}
+
+/* Count this boot as a strike before Bluetooth starts; at the limit run in link safe mode. */
+static void link_strikes_on_boot(void)
+{
+    uint8_t stored = app_settings_get_link_strikes(CONFIG_BT_DIS_FW_REV_STR);
+    uint8_t next;
+
+    link_safe_mode = link_policy_boot_strikes(stored, &next);
+    if (link_safe_mode) {
+        LOG_WRN("Link safe mode: %u boots of %s ended within %d s; using the 3.0.23 link behaviour",
+                stored, CONFIG_BT_DIS_FW_REV_STR, LINK_POLICY_STRIKE_CLEAR_MS / 1000);
+    } else if (app_settings_save_link_strikes(CONFIG_BT_DIS_FW_REV_STR, next) != 0) {
+        link_strikes_unsaved = true; /* safe mode cannot engage on a later boot: report it */
+    }
+    k_work_reschedule(&link_strikes_clear_work, K_MSEC(LINK_POLICY_STRIKE_CLEAR_MS));
+}
+
+/* After 5 minutes of uptime: clear the strikes, or after a safe-mode boot leave one short of
+ * the limit so the next boot tries the link policy once more (link_policy.h). */
+static void link_strikes_clear_work_handler(struct k_work *work)
+{
+    ARG_UNUSED(work);
+
+    uint8_t keep = link_policy_strikes_after_uptime(link_safe_mode);
+
+    if (app_settings_save_link_strikes(CONFIG_BT_DIS_FW_REV_STR, keep) != 0) {
+        link_strikes_unsaved = true;
+        return;
+    }
+    LOG_INF("Link strikes set to %u after %d s uptime", keep, LINK_POLICY_STRIKE_CLEAR_MS / 1000);
 }
 
 static void update_phy(struct bt_conn *conn)
@@ -1519,6 +1768,13 @@ int transport_off()
         LOG_WRN("Pusher thread aborted during transport_off");
     }
 
+    // The disconnect callback may not run before bt_disable(): stop the link-policy works and drop
+    // their reference here so no handler issues HCI commands into a disabled stack. The flag goes
+    // first, so a connect callback that publishes after this release drops its reference again and
+    // nothing is scheduled or acts from here on.
+    atomic_set(&link_works_stopped, 1);
+    link_works_release();
+
     // First disconnect any active connections
     if (current_connection != NULL) {
         bt_conn_disconnect(current_connection, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
@@ -1576,6 +1832,8 @@ int transport_start()
         }
     }
 #endif
+
+    link_strikes_on_boot();
 
     // Configure callbacks
     bt_conn_cb_register(&_callback_references);

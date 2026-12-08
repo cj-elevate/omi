@@ -1,5 +1,7 @@
 #include "lib/core/settings.h"
 
+#include <string.h>
+
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/settings/settings.h>
@@ -23,6 +25,17 @@ struct lsm6dsl_time_base {
 };
 
 static struct lsm6dsl_time_base lsm6dsl_time_base = {0};
+
+/* Boot strikes of one firmware image (link_policy.h): a record saved by another image reads as 0. */
+struct link_strikes {
+    char fw[16];
+    uint8_t strikes;
+};
+
+static struct link_strikes link_strikes = {0};
+
+BUILD_ASSERT(sizeof(CONFIG_BT_DIS_FW_REV_STR) <= sizeof(((struct link_strikes *)0)->fw),
+             "the DIS firmware string must fit the boot-strike record");
 
 static int settings_set(const char *name, size_t len, settings_read_cb read_cb, void *cb_arg)
 {
@@ -123,6 +136,21 @@ static int settings_set(const char *name, size_t len, settings_read_cb read_cb, 
         LOG_WRN("lsm6dsl_time_base size mismatch: len=%u expected=%u (or legacy %u)",
             (unsigned)len, (unsigned)sizeof(lsm6dsl_time_base), (unsigned)(sizeof(uint64_t) + sizeof(uint32_t)));
         return -EINVAL;
+    }
+
+    if (settings_name_steq(name, "link_strikes", &next) && !next) {
+        if (len != sizeof(link_strikes)) {
+            return -EINVAL;
+        }
+        struct link_strikes rec;
+
+        rc = read_cb(cb_arg, &rec, sizeof(rec));
+        if (rc != (int)sizeof(rec)) {
+            return rc < 0 ? rc : -EINVAL; /* a short read leaves the record empty (0 strikes) */
+        }
+        rec.fw[sizeof(rec.fw) - 1] = '\0';
+        link_strikes = rec;
+        return 0;
     }
 
     return -ENOENT;
@@ -244,6 +272,29 @@ int app_settings_save_mic_gain(uint8_t new_gain)
 uint8_t app_settings_get_mic_gain(void)
 {
     return mic_gain;
+}
+
+uint8_t app_settings_get_link_strikes(const char *fw)
+{
+    if (strncmp(link_strikes.fw, fw, sizeof(link_strikes.fw)) != 0) {
+        return 0;
+    }
+    return link_strikes.strikes;
+}
+
+int app_settings_save_link_strikes(const char *fw, uint8_t strikes)
+{
+    struct link_strikes rec = {0};
+
+    strncpy(rec.fw, fw, sizeof(rec.fw) - 1);
+    rec.strikes = strikes;
+    int err = settings_save_one("omi/link_strikes", &rec, sizeof(rec));
+    if (err) {
+        LOG_ERR("Failed to save link_strikes (err %d)", err);
+        return err;
+    }
+    link_strikes = rec;
+    return 0;
 }
 
 int app_settings_factory_reset(void)
