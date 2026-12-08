@@ -1,10 +1,13 @@
 #include "lib/core/settings.h"
 
+#include <stddef.h>
 #include <string.h>
 
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/settings/settings.h>
+
+#include "lib/core/link_policy.h"
 
 LOG_MODULE_REGISTER(app_settings, CONFIG_LOG_DEFAULT_LEVEL);
 
@@ -26,16 +29,22 @@ struct lsm6dsl_time_base {
 
 static struct lsm6dsl_time_base lsm6dsl_time_base = {0};
 
-/* Boot strikes of one firmware image (link_policy.h): a record saved by another image reads as 0. */
+/* Boot strikes of one firmware image: the v1 record layout of link_policy.h. Later layouts
+ * only append fields, so this struct stays the prefix every image reads. */
 struct link_strikes {
-    char fw[16];
+    char fw[LINK_STRIKE_RECORD_FW_LEN];
     uint8_t strikes;
 };
 
 static struct link_strikes link_strikes = {0};
+static enum link_strike_record link_strikes_record = LINK_STRIKE_RECORD_NONE;
 
+BUILD_ASSERT(sizeof(struct link_strikes) == LINK_STRIKE_RECORD_V1_LEN &&
+                 offsetof(struct link_strikes, fw) == 0 &&
+                 offsetof(struct link_strikes, strikes) == LINK_STRIKE_RECORD_FW_LEN,
+             "the boot-strike record v1 layout is a stable prefix (link_policy.h)");
 BUILD_ASSERT(sizeof(CONFIG_BT_DIS_FW_REV_STR) <= sizeof(((struct link_strikes *)0)->fw),
-             "the DIS firmware string must fit the boot-strike record");
+             "the DIS firmware string and its NUL must fit the boot-strike record");
 
 static int settings_set(const char *name, size_t len, settings_read_cb read_cb, void *cb_arg)
 {
@@ -139,18 +148,26 @@ static int settings_set(const char *name, size_t len, settings_read_cb read_cb, 
     }
 
     if (settings_name_steq(name, "link_strikes", &next) && !next) {
-        if (len != sizeof(link_strikes)) {
-            return -EINVAL;
-        }
-        struct link_strikes rec;
+        /* Any layout is read by its v1 prefix (later layouts only append); a record that cannot be
+         * read is kept as UNREADABLE, which counts near the strike limit, never as 0 strikes. */
+        struct link_strikes rec = {0};
+        ssize_t prefix_read = 0;
 
-        rc = read_cb(cb_arg, &rec, sizeof(rec));
-        if (rc != (int)sizeof(rec)) {
-            return rc < 0 ? rc : -EINVAL; /* a short read leaves the record empty (0 strikes) */
+        if (len >= sizeof(rec)) {
+            prefix_read = read_cb(cb_arg, &rec, sizeof(rec));
         }
-        rec.fw[sizeof(rec.fw) - 1] = '\0';
-        link_strikes = rec;
-        return 0;
+        link_strikes_record = link_policy_strike_record_state(len, (long)prefix_read);
+        if (link_strikes_record == LINK_STRIKE_RECORD_VALID) {
+            rec.fw[sizeof(rec.fw) - 1] = '\0';
+            link_strikes = rec;
+        } else {
+            link_strikes = (struct link_strikes){0};
+            if (link_strikes_record == LINK_STRIKE_RECORD_UNREADABLE) {
+                LOG_WRN("link_strikes record unreadable (len %u, read %d)", (unsigned int)len,
+                        (int)prefix_read);
+            }
+        }
+        return 0; /* consumed: its state is kept above */
     }
 
     return -ENOENT;
@@ -276,10 +293,9 @@ uint8_t app_settings_get_mic_gain(void)
 
 uint8_t app_settings_get_link_strikes(const char *fw)
 {
-    if (strncmp(link_strikes.fw, fw, sizeof(link_strikes.fw)) != 0) {
-        return 0;
-    }
-    return link_strikes.strikes;
+    bool same_image = strncmp(link_strikes.fw, fw, sizeof(link_strikes.fw)) == 0;
+
+    return link_policy_stored_strikes(link_strikes_record, same_image, link_strikes.strikes);
 }
 
 int app_settings_save_link_strikes(const char *fw, uint8_t strikes)
@@ -294,6 +310,7 @@ int app_settings_save_link_strikes(const char *fw, uint8_t strikes)
         return err;
     }
     link_strikes = rec;
+    link_strikes_record = LINK_STRIKE_RECORD_VALID;
     return 0;
 }
 

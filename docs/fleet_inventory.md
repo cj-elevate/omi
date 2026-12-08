@@ -198,7 +198,7 @@ of recovery (voice-gateway `docs/ble_link_diagnosis.md`). Up to 3.0.23 the link 
   when the net core has dynamic TX power control). No TX power write in this image.
 - Telemetry v2 (20 bytes): byte 18 is the connection TX power in dBm (int8, 127 = unknown), byte 19 the radio flags
   (bit0 TX power read, bit1 dynamic control live, bit3 link safe mode, bit4 supervision at target, bit5 strike save
-  failed). v1 parsers read the 18-byte prefix.
+  failed; 3.0.25: the last strike save failed). v1 parsers read the 18-byte prefix.
 - Boot-strike link safe mode (no J-Link is attached, and MCUboot cannot revert): every boot of this image counts a
   strike (settings key `omi/link_strikes`, tagged with the DIS string) that 5 minutes of uptime clears. After 3 boots
   that each ended within 5 minutes, that boot runs the 3.0.23 link behaviour (4 s, the old re-request rule, no TX power
@@ -213,8 +213,36 @@ of recovery (voice-gateway `docs/ble_link_diagnosis.md`). Up to 3.0.23 the link 
   newer peer. The older MTU-recheck and heartbeat works still read `current_connection` (unchanged).
 
 Guards: `./link_policy_test.sh --release dfu_images/3.0.24` (host-compiled policy unit test, Kconfig/source agreement,
-retained image checks) and `RELEASE_DIR=dfu_images/3.0.24 ./phy_policy_test.sh`. The DFU record is added here after
-the OTA.
+retained image checks) and `RELEASE_DIR=dfu_images/3.0.24 ./phy_policy_test.sh`.
+
+DFU of EB:D8: 2026-12-07 8:41:03 to 8:41:20 PM ET (`deploy_dfu.sh`, gateway deploy `8011f8ae96c02a66`, app image only).
+Reconnected 8:41:39 PM ET on fw 3.0.24: interval 12 (15 ms), latency 0, supervision 2000 (20 s), radio flags 19 (TX
+power read, dynamic control live, supervision at target; no safe mode), TX power +3 dBm.
+
+## Link policy (3.0.25)
+
+3.0.25 (app core only, built 2026-12-08 with NCS v2.9.0, `dfu_images/3.0.25/`) closes the four low review findings
+of 3.0.24. Normal-mode connection parameters and the GATT database are unchanged (`.config` differs from 3.0.24 only in
+the DIS string, `CONFIG_BT_GATT_AUTHORIZATION_CUSTOM=y` and the build-tree path of the same MCUboot signing key).
+
+- GAP PPCP in safe mode: Zephyr compiles PPCP from `CONFIG_BT_PERIPHERAL_PREF_*` (20 s) into a const GAP service
+  (NCS `gatt.c` `read_ppcp`), so no image can change it per boot without an SDK patch. A safe-mode boot registers a
+  GATT read-authorization callback that refuses reads of the PPCP value (ATT error 0x08), so safe mode never states
+  20 s; its 4 s request is the only parameter set it asks for. A normal boot registers nothing. The relay never reads
+  PPCP. A phone with a cached GATT database keeps the value it read earlier.
+- Strike record: the 17-byte 3.0.24 layout (16-byte DIS tag, then the count) is a stable prefix that later layouts may
+  only extend, and every record at least that long is read by it. A record that exists but cannot be read (shorter, or
+  its read fails) counts 2 strikes, never 0: the guard stays armed and one more short boot engages safe mode when that
+  boot's save succeeds; a 5-minute boot rewrites it when its save succeeds. The settings handler no longer returns an error for it. Not detected: a record whose bytes
+  are corrupted at an intact length (a corrupted tag reads as another image, 0 strikes).
+- Failed re-assert: a rejection by the phone already comes back through `le_param_updated` with the old values and
+  re-enters the re-assert (NCS `hci_core.c` `le_conn_update_complete`). A local send error (a procedure in progress,
+  no buffer) had no callback; the re-assert now retries it after 2 s, within the same 4 sends per connection. Not
+  retried: a local failure of the host's own deferred request 5 s after connect, or an L2CAP request never answered.
+- bit5 now means the last strike save failed (the saved count is stale): every save sets it from its own result, so a
+  later save that works clears it.
+
+Guards: `./link_policy_test.sh --release dfu_images/3.0.25` and `RELEASE_DIR=dfu_images/3.0.25 ./phy_policy_test.sh`.
 
 ## Network core
 

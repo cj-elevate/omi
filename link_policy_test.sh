@@ -2,13 +2,16 @@
 # Regression tests for the pendant's BLE link policy (3.0.24): 20 s supervision timeout owned by
 # the pendant (re-asserted when the phone overwrites it), read-only TX power telemetry (v2 record),
 # and the boot-strike link safe mode. Every pendant drop is a supervision timeout at the edge of
-# sensitivity; a fade shorter than the timeout no longer ends the link.
+# sensitivity; a fade shorter than the timeout no longer ends the link. 3.0.25: safe mode refuses
+# GAP PPCP reads, the strike record is read by a stable prefix (unreadable keeps the guard armed),
+# a failed re-assert send is retried within its budget, and bit5 follows the last strike save.
 #
 # Usage: ./link_policy_test.sh [--release DIR]
 # Always: host-compiles and runs omi/firmware/omi/tests/host/test_link_policy.c (CC, default gcc;
-# a bare `cc` on this host is the session launcher, not a compiler) and
-# checks omi.conf / transport.c. With --release DIR (a dfu_images/<ver>/ dir holding
-# app_<ver>.config) it also checks the built configuration.
+# a bare `cc` on this host is the session launcher, not a compiler; this is the behavioural test)
+# and checks omi.conf / transport.c / settings.c with STATIC source guards (text tripwires that
+# keep the wiring to the tested decisions; they prove no behaviour). With --release DIR (a
+# dfu_images/<ver>/ dir holding app_<ver>.config) it also checks the built configuration.
 
 set -uo pipefail
 
@@ -23,6 +26,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 OMI="$HERE/omi/firmware/omi"
 CONF="$OMI/omi.conf"
 TRANSPORT="$OMI/src/lib/core/transport.c"
+SETTINGS="$OMI/src/settings.c"
 
 pass=0
 fail=0
@@ -86,7 +90,15 @@ grep -q 'link_policy_strikes_after_uptime(link_safe_mode)' "$TRANSPORT"; judge "
 handlers="$(awk '/^static void (param_reassert|tx_power)_work_handler\(struct k_work \*work\)$/,/^}/' "$TRANSPORT")"  # definitions, not the forward declarations
 [[ "$(grep -c 'struct bt_conn \*conn = atomic_ptr_get(&link_work_conn);' <<<"$handlers")" == 2 ]] && ! grep -qE 'current_connection|bt_conn_(un)?ref' <<<"$handlers"
 judge "work handlers read link_work_conn atomically only (no global, no ref churn)" $?
-! grep -qE 'k_work_(schedule|reschedule|submit)' <<<"$handlers"; judge "no handler reschedules a link work (cancel then clear holds)" $?
+# k_work_reschedule/submit ignore a cancel in progress; k_work_schedule is refused during one (Zephyr kernel/work.c)
+! grep -qE 'k_work_(reschedule|submit)' <<<"$handlers"; judge "no handler reschedules or submits a link work (cancel then clear holds)" $?
+reassert_h="$(awk '/^static void param_reassert_work_handler\(struct k_work \*work\)$/,/^}/' "$TRANSPORT")"
+txp_h="$(awk '/^static void tx_power_work_handler\(struct k_work \*work\)$/,/^}/' "$TRANSPORT")"
+[[ "$(grep -vE '^[[:space:]]*(/\*|\*)' <<<"$handlers" | grep -c 'k_work_schedule')" == 1 && "$(grep -c 'k_work_schedule(&param_reassert_work, K_MSEC(LINK_POLICY_REASSERT_DELAY_MS));' <<<"$reassert_h")" == 1 ]] &&
+    ! grep -qE 'k_work_(schedule|reschedule|submit)' <<<"$txp_h"
+judge "the only handler-armed work is the re-assert arming itself with k_work_schedule" $?
+grep -q 'if (!atomic_get(&link_works_stopped) && link_policy_reassert_retry(err, (uint8_t)used)) {' <<<"$reassert_h"
+judge "re-assert retry gated by the stop flag and link_policy_reassert_retry()" $?
 release="$(awk '/^static void link_works_release\(void\)$/,/^}/' "$TRANSPORT")"
 c1="$(grep -n 'k_work_cancel_delayable_sync(&param_reassert_work' <<<"$release" | head -1 | cut -d: -f1)"
 c2="$(grep -n 'k_work_cancel_delayable_sync(&tx_power_work' <<<"$release" | head -1 | cut -d: -f1)"
@@ -130,6 +142,32 @@ stop_line="$(grep -n 'atomic_set(&link_works_stopped, 1);' <<<"$off" | head -1 |
 judge "transport_off raises the stop flag before its release" $? "stop=$stop_line release=$rel_line"
 ! grep -qE 'link_works_release\(\);' <<<"$handlers"; judge "no handler calls link_works_release (self-wait)" $?
 
+# 3.0.25 wiring (static): PPCP refusal registered on a safe-mode boot only, strike saves set bit5 from their own
+# result, the settings handler classifies the record and never fails the load
+[[ "$(grep -c '^CONFIG_BT_GATT_AUTHORIZATION_CUSTOM=y$' "$CONF")" == 1 ]]; judge "omi.conf enables GATT read authorization" $?
+[[ "$(grep -rc 'bt_gatt_authorization_cb_register(' "$OMI/src" | awk -F: '{s += $2} END {print s}')" == 1 ]]
+judge "one GATT authorization registration in the app" $?
+body="$(awk '/^static void link_strikes_on_boot\(void\)/,/^}/' "$TRANSPORT")"
+if_l="$(grep -n '^    if (link_safe_mode) {$' <<<"$body" | head -1 | cut -d: -f1)"
+reg_l="$(grep -n 'bt_gatt_authorization_cb_register(&link_authorization_cb)' <<<"$body" | head -1 | cut -d: -f1)"
+else_l="$(grep -n '^    } else {$' <<<"$body" | head -1 | cut -d: -f1)"
+[[ -n "$if_l" && -n "$reg_l" && -n "$else_l" && "$if_l" -lt "$reg_l" && "$reg_l" -lt "$else_l" ]]
+judge "PPCP read refusal registered inside the safe-mode branch only" $? "if=$if_l register=$reg_l else=$else_l"
+auth="$(awk '/^static bool link_read_authorize\(/,/^}/' "$TRANSPORT")"
+grep -q 'return link_policy_ppcp_readable(link_safe_mode, bt_uuid_cmp(attr->uuid, BT_UUID_GAP_PPCP) == 0);' <<<"$auth"
+judge "authorization callback decides through link_policy_ppcp_readable on the PPCP value" $?
+[[ "$(grep -c 'app_settings_save_link_strikes(' "$TRANSPORT")" == 1 ]] &&
+    grep -q 'atomic_set(&link_strikes_unsaved, link_policy_strikes_stale_after_save(err));' "$TRANSPORT" &&
+    ! grep -qE '^[[:space:]]+link_strikes_unsaved = ' "$TRANSPORT"
+judge "every strike save sets bit5 from its own result (link_strikes_save)" $?
+sset="$(awk '/^static int settings_set\(/,/^}/' "$SETTINGS")"
+strk="$(awk '/settings_name_steq\(name, "link_strikes", &next\)/,/^    }$/' <<<"$sset")"
+grep -q 'link_strikes_record = link_policy_strike_record_state(len, (long)prefix_read);' <<<"$strk" &&
+    [[ "$(grep -c 'return ' <<<"$strk")" == 1 ]] && grep -q 'return 0;' <<<"$strk"
+judge "settings handler classifies the strike record and consumes it (returns 0)" $?
+grep -q 'return link_policy_stored_strikes(link_strikes_record, same_image, link_strikes.strikes);' "$SETTINGS"
+judge "strike getter decides through link_policy_stored_strikes" $?
+
 # 4. optional: the built configuration
 if [[ -n "$release_dir" ]]; then
     cfg="$(ls "$release_dir"/app_*.config 2>/dev/null | head -1)"
@@ -140,6 +178,7 @@ if [[ -n "$release_dir" ]]; then
         [[ "$(conf_value CONFIG_BT_DIS_FW_REV_STR "$cfg")" == "$(conf_value CONFIG_BT_DIS_FW_REV_STR "$CONF")" ]]
         judge "release DIS version matches omi.conf" $?
         [[ "$(conf_value CONFIG_BT_CONN_PARAM_UPDATE_TIMEOUT "$cfg")" == 5000 ]]; judge "release host param update timer 5 s" $?
+        [[ "$(conf_value CONFIG_BT_GATT_AUTHORIZATION_CUSTOM "$cfg")" == y ]]; judge "release GATT read authorization built in" $?
     fi
 fi
 

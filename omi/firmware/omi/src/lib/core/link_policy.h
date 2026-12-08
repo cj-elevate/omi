@@ -6,7 +6,12 @@
  *   request lands last (its service-discovery fast params, the relay's priority request,
  *   then the pendant's own). The pendant re-asserts its preferred parameters when an
  *   update leaves the supervision timeout below target or the interval above the
- *   preferred maximum, a bounded number of times per connection.
+ *   preferred maximum, a bounded number of times per connection. A rejection by the phone
+ *   comes back through le_param_updated with the unchanged values (NCS v2.9.0 hci_core.c
+ *   le_conn_update_complete), which re-enters this path; a local send error brings no
+ *   callback, so the re-assert retries it itself within the same budget (3.0.25).
+ *   Limit: a local send error of the host's own deferred request 5 s after connect, or an
+ *   L2CAP request the phone never answers, has no callback and is not retried.
  * - Boot strikes: overwrite-only MCUboot has no revert, so a new image that crash-loops
  *   on connect could only be recovered with a J-Link. Every boot of this image counts a
  *   strike that a 5 minute uptime clears; at LINK_POLICY_STRIKE_LIMIT strikes the image
@@ -17,7 +22,11 @@
  *   of the image's life, and a real crash loop costs one crash per power cycle.
  *   Limits: the 5 minutes run from boot, not from a connection (a crash on a connection that
  *   starts later is not counted); a crash before transport_start() or in code shared with
- *   safe mode is not mitigated.
+ *   safe mode is not mitigated. The strike record is read by a stable prefix, and a record
+ *   that exists but cannot be read keeps the guard armed instead of reading as 0 strikes;
+ *   a record whose bytes are corrupted at an intact length is not detected.
+ * - GAP PPCP: Zephyr compiles it from CONFIG_BT_PERIPHERAL_PREF_* (20 s) into a const GAP
+ *   service, so it cannot carry the safe-mode 4 s; a safe-mode boot refuses reads of it.
  * - Telemetry v2 radio bytes: byte 18 is the connection TX power in dBm (int8,
  *   LINK_POLICY_TX_POWER_UNKNOWN when not read), byte 19 the radio flags below.
  */
@@ -25,6 +34,7 @@
 #define LINK_POLICY_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* 3.0.23 supervision timeout (4 s, 10 ms units): what link safe mode requests. */
@@ -46,7 +56,7 @@ _Static_assert(LINK_POLICY_STRIKE_LIMIT >= 2, "the safe-mode decay leaves LIMIT 
 #define LINK_RADIO_FLAG_TX_POWER_DYN    (1 << 1) /* VS Read TX Power answered: dynamic control is live */
 #define LINK_RADIO_FLAG_SAFE_MODE       (1 << 3) /* boot strikes reached the limit: 3.0.23 link behaviour */
 #define LINK_RADIO_FLAG_SUPERVISION_OK  (1 << 4) /* last negotiated supervision timeout >= target */
-#define LINK_RADIO_FLAG_STRIKES_UNSAVED (1 << 5) /* a boot-strike record save failed during this boot */
+#define LINK_RADIO_FLAG_STRIKES_UNSAVED (1 << 5) /* the last boot-strike record save failed: the saved count is stale */
 
 /*
  * True when the negotiated parameters miss the pendant's preference: the supervision
@@ -64,6 +74,82 @@ static inline bool link_policy_needs_reassert(uint16_t interval, uint16_t timeou
 static inline bool link_policy_reassert_allowed(uint8_t used)
 {
     return used < LINK_POLICY_REASSERT_MAX;
+}
+
+/*
+ * True when a re-assert send that returned [send_err] should be tried again after
+ * LINK_POLICY_REASSERT_DELAY_MS ([used] sends so far, this one included). Failed sends count
+ * against the same budget, so a connection makes at most LINK_POLICY_REASSERT_MAX sends.
+ */
+static inline bool link_policy_reassert_retry(int send_err, uint8_t used)
+{
+    return send_err != 0 && link_policy_reassert_allowed(used);
+}
+
+/* True when a GAP PPCP read may be answered: always, except the PPCP value in link safe mode. */
+static inline bool link_policy_ppcp_readable(bool safe_mode, bool is_ppcp)
+{
+    return !(safe_mode && is_ppcp);
+}
+
+/*
+ * Boot-strike record (settings key omi/link_strikes). Layout v1: the DIS firmware string,
+ * NUL padded to LINK_STRIKE_RECORD_FW_LEN bytes, then the strike count. It is a stable
+ * prefix: a later layout may only append fields and keeps these two at these offsets with
+ * this meaning, so every image reads any record at least LINK_STRIKE_RECORD_V1_LEN long.
+ */
+#define LINK_STRIKE_RECORD_FW_LEN 16
+#define LINK_STRIKE_RECORD_V1_LEN (LINK_STRIKE_RECORD_FW_LEN + 1)
+
+enum link_strike_record {
+    LINK_STRIKE_RECORD_NONE,       /* no record, or a deleted one */
+    LINK_STRIKE_RECORD_VALID,      /* the v1 prefix was read */
+    LINK_STRIKE_RECORD_UNREADABLE, /* shorter than the v1 prefix, or the prefix read failed */
+};
+
+/*
+ * Classifies a saved record of [len] bytes. [prefix_read] is what reading its first
+ * LINK_STRIKE_RECORD_V1_LEN bytes returned (bytes read or a negative errno); it is ignored
+ * when [len] is shorter, since nothing is read then.
+ */
+static inline enum link_strike_record link_policy_strike_record_state(size_t len, long prefix_read)
+{
+    if (len == 0) {
+        return LINK_STRIKE_RECORD_NONE;
+    }
+    if (len < LINK_STRIKE_RECORD_V1_LEN || prefix_read != (long)LINK_STRIKE_RECORD_V1_LEN) {
+        return LINK_STRIKE_RECORD_UNREADABLE;
+    }
+    return LINK_STRIKE_RECORD_VALID;
+}
+
+/*
+ * Strikes this image counts from the saved record ([same_image]: its tag is this image's
+ * DIS string). No record, or another image's (a new OTA), counts 0. A record that exists
+ * but cannot be read counts LINK_POLICY_STRIKE_LIMIT - 1, never 0: the guard stays armed
+ * (one more short boot engages safe mode) and a 5 minute boot rewrites a valid record.
+ */
+static inline uint8_t link_policy_stored_strikes(enum link_strike_record rec, bool same_image,
+                                                 uint8_t strikes)
+{
+    switch (rec) {
+    case LINK_STRIKE_RECORD_VALID:
+        return same_image ? strikes : 0;
+    case LINK_STRIKE_RECORD_UNREADABLE:
+        return (uint8_t)(LINK_POLICY_STRIKE_LIMIT - 1);
+    case LINK_STRIKE_RECORD_NONE:
+    default:
+        return 0;
+    }
+}
+
+/*
+ * Telemetry bit5 after a strike-record save that returned [save_err]: the saved count is
+ * stale only while the last save failed, so a later save that succeeds clears it.
+ */
+static inline bool link_policy_strikes_stale_after_save(int save_err)
+{
+    return save_err != 0;
 }
 
 /*

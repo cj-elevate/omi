@@ -63,7 +63,9 @@ uint16_t current_package_index = 0;
 /* Link policy state (link_policy.h). link_safe_mode is set once in transport_start() before
  * Bluetooth starts; the atomics are written on the BT RX thread and the system workqueue. */
 static bool link_safe_mode;
-static volatile bool link_strikes_unsaved; /* set on the main thread or the system workqueue, read by telemetry */
+/* Telemetry bit5: the last strike-record save failed. Written on the main thread and the system
+ * workqueue, read by telemetry. */
+static atomic_t link_strikes_unsaved = ATOMIC_INIT(0);
 /* The connection the link-policy works act on: a reference taken in _transport_connected and dropped by
  * link_works_release(), which first waits for a running handler. A handler never sees a released
  * connection or a newer peer. Only atomic_ptr_* touches it: a disconnect (BT RX thread) and a
@@ -538,7 +540,7 @@ static void send_telemetry(struct bt_conn *conn)
     if (atomic_get(&link_supervision_ok)) {
         radio_flags |= LINK_RADIO_FLAG_SUPERVISION_OK;
     }
-    if (link_strikes_unsaved) {
+    if (atomic_get(&link_strikes_unsaved)) {
         radio_flags |= LINK_RADIO_FLAG_STRIKES_UNSAVED;
     }
     link_policy_pack_radio(&payload[18], (radio_flags & LINK_RADIO_FLAG_TX_POWER_READ) != 0,
@@ -1152,9 +1154,12 @@ static void update_conn_params(struct bt_conn *conn)
  * whose two callers both run on the system workqueue (control_action_work for the control
  * power-off, broadcast_battery_level's critical-battery shutdown). The handlers run on the system
  * workqueue and never wait on the BT RX thread, so the wait cannot deadlock; called on the system
- * workqueue itself, neither handler can be running, so it returns at once. Only the BT RX thread
- * schedules the works and no handler reschedules itself, so nothing starts a handler between the
- * cancel and the clear. A disconnect and a transport_off() may run this at the same time: the
+ * workqueue itself, neither handler can be running, so it returns at once. The BT RX thread
+ * schedules the works; the one handler that arms work (the re-assert retry) arms only itself, with
+ * k_work_schedule(), which Zephyr refuses while a cancel is in progress (kernel/work.c
+ * k_work_schedule_for_queue schedules only an idle or running item), and a timer it armed before
+ * the cancel is removed by the cancel, so nothing starts a handler between the cancel and the
+ * clear. A disconnect and a transport_off() may run this at the same time: the
  * atomic clear hands the reference to exactly one of them, so it is dropped once.
  * Never call it from a link-policy handler (cancel_sync would wait for itself). */
 static void link_works_release(void)
@@ -1170,7 +1175,8 @@ static void link_works_release(void)
     }
 }
 
-/* System workqueue: one re-assert request when the live params still miss the preference. */
+/* System workqueue: one re-assert request when the live params still miss the preference, retried
+ * after a local send error within the same per-connection budget. */
 static void param_reassert_work_handler(struct k_work *work)
 {
     ARG_UNUSED(work);
@@ -1192,6 +1198,18 @@ static void param_reassert_work_handler(struct k_work *work)
 
         LOG_INF("Conn params re-assert %d/%d (was interval %u, timeout %u): err %d",
                 (int)used, LINK_POLICY_REASSERT_MAX, info.le.interval, info.le.timeout, err);
+
+        /* A local send error (HCI Command Disallowed while another procedure runs, no buffer)
+         * brings no le_param_updated callback, so nothing else would retry it. A rejection by the
+         * phone does not land here: it comes back through le_param_updated with the unchanged
+         * values (link_policy.h). The retry re-reads the live params first, so it sends nothing
+         * once they match. k_work_schedule(), never reschedule: see link_works_release(). */
+        if (!atomic_get(&link_works_stopped) && link_policy_reassert_retry(err, (uint8_t)used)) {
+            int rc = k_work_schedule(&param_reassert_work, K_MSEC(LINK_POLICY_REASSERT_DELAY_MS));
+
+            LOG_INF("Conn params re-assert retry in %d ms (schedule %d)", LINK_POLICY_REASSERT_DELAY_MS,
+                    rc);
+        }
     }
 }
 
@@ -1268,6 +1286,36 @@ static void tx_power_work_handler(struct k_work *work)
     atomic_set(&link_tx_power_flags, flags);
 }
 
+/* Save this image's strike count. Telemetry bit5 follows the last save: set by a failed one,
+ * cleared by the next one that succeeds (link_policy_strikes_stale_after_save). */
+static int link_strikes_save(uint8_t strikes)
+{
+    int err = app_settings_save_link_strikes(CONFIG_BT_DIS_FW_REV_STR, strikes);
+
+    atomic_set(&link_strikes_unsaved, link_policy_strikes_stale_after_save(err));
+    return err;
+}
+
+/* GAP PPCP is Zephyr's compile-time CONFIG_BT_PERIPHERAL_PREF_* (20 s) in a const GAP service
+ * (gatt.c read_ppcp), so it cannot carry the safe-mode 4 s. A safe-mode boot registers this
+ * callback, which refuses reads of the PPCP value (ATT Insufficient Authorization): safe mode
+ * never states 20 s, and its own 4 s request is the only parameter set it asks for. A normal
+ * boot registers nothing, so its ATT path is unchanged; the GATT database and its hash are the
+ * same in both modes. Runs on the BT RX thread; link_safe_mode is latched before bt_enable(). */
+static bool link_read_authorize(struct bt_conn *conn, const struct bt_gatt_attr *attr)
+{
+    ARG_UNUSED(conn);
+
+    return link_policy_ppcp_readable(link_safe_mode, bt_uuid_cmp(attr->uuid, BT_UUID_GAP_PPCP) == 0);
+}
+
+static const struct bt_gatt_authorization_cb link_authorization_cb = {
+    .read_authorize = link_read_authorize,
+};
+
+BUILD_ASSERT(IS_ENABLED(CONFIG_BT_GATT_AUTHORIZATION_CUSTOM),
+             "link safe mode refuses GAP PPCP reads through the GATT authorization callback");
+
 /* Count this boot as a strike before Bluetooth starts; at the limit run in link safe mode. */
 static void link_strikes_on_boot(void)
 {
@@ -1278,8 +1326,15 @@ static void link_strikes_on_boot(void)
     if (link_safe_mode) {
         LOG_WRN("Link safe mode: %u boots of %s ended within %d s; using the 3.0.23 link behaviour",
                 stored, CONFIG_BT_DIS_FW_REV_STR, LINK_POLICY_STRIKE_CLEAR_MS / 1000);
-    } else if (app_settings_save_link_strikes(CONFIG_BT_DIS_FW_REV_STR, next) != 0) {
-        link_strikes_unsaved = true; /* safe mode cannot engage on a later boot: report it */
+        int err = bt_gatt_authorization_cb_register(&link_authorization_cb);
+        if (err) {
+            /* Only -EALREADY (this is the one registration; a repeated transport_start() in the same boot
+             * also gets it, and the refusal registered first stays in effect) or -ENOSYS (BUILD_ASSERT
+             * above) fail it. Bluetooth still starts: a safe-mode pendant without a link would be stranded. */
+            LOG_ERR("Safe mode: GAP PPCP read refusal not registered (err %d)", err);
+        }
+    } else {
+        (void)link_strikes_save(next); /* a failed save sets bit5: this boot is not counted */
     }
     k_work_reschedule(&link_strikes_clear_work, K_MSEC(LINK_POLICY_STRIKE_CLEAR_MS));
 }
@@ -1292,8 +1347,7 @@ static void link_strikes_clear_work_handler(struct k_work *work)
 
     uint8_t keep = link_policy_strikes_after_uptime(link_safe_mode);
 
-    if (app_settings_save_link_strikes(CONFIG_BT_DIS_FW_REV_STR, keep) != 0) {
-        link_strikes_unsaved = true;
+    if (link_strikes_save(keep) != 0) {
         return;
     }
     LOG_INF("Link strikes set to %u after %d s uptime", keep, LINK_POLICY_STRIKE_CLEAR_MS / 1000);

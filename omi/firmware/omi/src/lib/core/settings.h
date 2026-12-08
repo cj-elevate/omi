@@ -95,8 +95,9 @@ int app_settings_get_lsm6dsl_time_base(uint64_t *epoch_s, uint32_t *imu_timestam
 int app_settings_factory_reset(void);
 
 /**
- * @brief Boot strikes saved for firmware image [fw] (link_policy.h); 0 when the saved
- * record belongs to another image or none exists.
+ * @brief Boot strikes saved for firmware image [fw] (link_policy.h link_policy_stored_strikes):
+ * 0 when the saved record belongs to another image or none exists, LINK_POLICY_STRIKE_LIMIT - 1
+ * when a record exists but cannot be read.
  */
 uint8_t app_settings_get_link_strikes(const char *fw);
 
