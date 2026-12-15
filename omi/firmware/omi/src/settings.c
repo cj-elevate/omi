@@ -29,6 +29,10 @@ struct lsm6dsl_time_base {
 
 static struct lsm6dsl_time_base lsm6dsl_time_base = {0};
 
+/* Cause of the last deliberate power-off (power_policy.h enum power_cause), saved just before
+ * System OFF and consumed once by the next boot (app_settings_take_shutdown_cause). */
+static uint8_t shutdown_cause;
+
 /* Boot strikes of one firmware image: the v1 record layout of link_policy.h. Later layouts
  * only append fields, so this struct stays the prefix every image reads. */
 struct link_strikes {
@@ -145,6 +149,14 @@ static int settings_set(const char *name, size_t len, settings_read_cb read_cb, 
         LOG_WRN("lsm6dsl_time_base size mismatch: len=%u expected=%u (or legacy %u)",
             (unsigned)len, (unsigned)sizeof(lsm6dsl_time_base), (unsigned)(sizeof(uint64_t) + sizeof(uint32_t)));
         return -EINVAL;
+    }
+
+    if (settings_name_steq(name, "shutdown_cause", &next) && !next) {
+        if (len != sizeof(shutdown_cause)) {
+            return -EINVAL;
+        }
+        rc = read_cb(cb_arg, &shutdown_cause, sizeof(shutdown_cause));
+        return rc >= 0 ? 0 : rc;
     }
 
     if (settings_name_steq(name, "link_strikes", &next) && !next) {
@@ -314,6 +326,29 @@ int app_settings_save_link_strikes(const char *fw, uint8_t strikes)
     return 0;
 }
 
+int app_settings_save_shutdown_cause(uint8_t cause)
+{
+    shutdown_cause = cause;
+    int err = settings_save_one("omi/shutdown_cause", &shutdown_cause, sizeof(shutdown_cause));
+    if (err) {
+        LOG_ERR("Failed to save shutdown_cause (err %d)", err);
+    }
+    return err;
+}
+
+uint8_t app_settings_take_shutdown_cause(void)
+{
+    uint8_t cause = shutdown_cause;
+
+    /* Cleared on first read, so a later watchdog reset or crash is not blamed on an old power-off.
+     * Only a non-zero record costs a flash write (one per power-off cycle). */
+    if (cause != 0) {
+        shutdown_cause = 0;
+        (void)settings_save_one("omi/shutdown_cause", &shutdown_cause, sizeof(shutdown_cause));
+    }
+    return cause;
+}
+
 int app_settings_factory_reset(void)
 {
     int err = 0;
@@ -333,6 +368,9 @@ int app_settings_factory_reset(void)
 
     rc = settings_delete("omi/lsm6dsl_time_base");
     if (rc) { LOG_ERR("Failed to delete lsm6dsl_time_base (%d)", rc); err = rc; }
+
+    rc = settings_delete("omi/shutdown_cause");
+    if (rc) { LOG_ERR("Failed to delete shutdown_cause (%d)", rc); err = rc; }
 
     if (!err) {
         LOG_INF("Factory reset: all app settings deleted");

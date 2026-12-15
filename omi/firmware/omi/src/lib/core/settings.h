@@ -107,4 +107,15 @@ uint8_t app_settings_get_link_strikes(const char *fw);
  */
 int app_settings_save_link_strikes(const char *fw, uint8_t strikes);
 
+/**
+ * @brief Save the cause of a deliberate power-off (power_policy.h enum power_cause) just before System OFF.
+ * @return 0 on success, negative errno otherwise.
+ */
+int app_settings_save_shutdown_cause(uint8_t cause);
+
+/**
+ * @brief Cause of the power-off that preceded this boot (0 = none); cleared on the first read.
+ */
+uint8_t app_settings_take_shutdown_cause(void);
+
 #endif // SETTINGS_H

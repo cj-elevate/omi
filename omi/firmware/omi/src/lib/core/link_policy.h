@@ -57,6 +57,11 @@ _Static_assert(LINK_POLICY_STRIKE_LIMIT >= 2, "the safe-mode decay leaves LIMIT 
 #define LINK_RADIO_FLAG_SAFE_MODE       (1 << 3) /* boot strikes reached the limit: 3.0.23 link behaviour */
 #define LINK_RADIO_FLAG_SUPERVISION_OK  (1 << 4) /* last negotiated supervision timeout >= target */
 #define LINK_RADIO_FLAG_STRIKES_UNSAVED (1 << 5) /* the last boot-strike record save failed: the saved count is stale */
+/* Power-input pins sampled when the record is built (3.0.26-diag; kept in 3.0.26 so the field shows which
+ * wake source a boot had): P1.06 charger-input sense high, charge-status pin low (charging). Bits 2 and 6 were
+ * free; bit 7 stays free. */
+#define LINK_RADIO_FLAG_VIN_HIGH        (1 << 2) /* VIN sense pin (P1.06) reads high */
+#define LINK_RADIO_FLAG_CHARGING        (1 << 6) /* charge-status pin (P0.07) reads low: the charger IC is charging */
 
 /*
  * True when the negotiated parameters miss the pendant's preference: the supervision

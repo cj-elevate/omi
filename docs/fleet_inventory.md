@@ -1,7 +1,7 @@
 ---
 type: reference
 project: omi-firmware
-updated: 2026-12-07
+updated: 2026-12-15
 ---
 
 # Pendant fleet inventory
@@ -243,6 +243,98 @@ the DIS string, `CONFIG_BT_GATT_AUTHORIZATION_CUSTOM=y` and the build-tree path 
   later save that works clears it.
 
 Guards: `./link_policy_test.sh --release dfu_images/3.0.25` and `RELEASE_DIR=dfu_images/3.0.25 ./phy_policy_test.sh`.
+
+## Power-off (3.0.26)
+
+3.0.26 (app core only) hardens power-off: System OFF is entered only with a wake source read back from the hardware, any
+failure after the radio is down ends in a reboot, and the phone is told why the link ends. The pure decisions live in
+`src/lib/core/power_policy.h` (design: voice-gateway `docs/plans/pendant-power-off/design.md`, D7). The code is
+`button.c` (shutdown thread), `dock_wake.c` (wake arming), `transport.c` (control opcode, notice, telemetry), `main.c`
+(boot class, watchdog gate) and `omi/firmware/omi/app.overlay` (the VIN pin node).
+
+- Trigger: power off is control characteristic `19B10041` opcode `0x02`, a 1-byte write; the action runs 300 ms after the
+  write. The old 2-byte `0xDE 0xAD` write (accepted up to 3.0.25) is removed: any write that is not exactly 1 byte is
+  rejected with ATT Invalid Attribute Length. The only other trigger is the low cell (below). A long button press is a
+  BLE notification only; there is no button power-off. The control handler and the battery monitor only post the request
+  to a dedicated power-off thread (`button.c` `power_off_thread`) and return, so neither ever blocks. The first request
+  wins; the notify-complete callback the notice waits on runs on the system workqueue, which is why the shutdown does
+  not run there.
+- Sequence on that thread (`shutdown_device`), in order:
+  1. LEDs off (they stay off), then a haptic pulse and short courtesy delays; a battery-critical shutdown skips the
+     pulse and the delays.
+  2. Restore this boot's strike count (`transport_restore_boot_strikes`): it cancels the 5 minute strike clear and, only
+     while that clear has not run and the boot is not in link safe mode, writes the count read before this boot's
+     increment back, so a deliberate power-off is not counted as a crash.
+  3. Send the power-down notice (below).
+  4. `transport_off`, then mic off, speaker and accelerometer off (when built in), SD off, and the button device
+     suspended.
+  5. Wait for a held button to be released, up to 60 s (polled every 50 ms); a button still down after that arms the
+     wake on release instead of blocking the shutdown.
+  6. Non-critical only: save the IMU time base for estimating time across System OFF.
+  7. Save the shutdown cause (best effort; it feeds the next boot's telemetry byte 21).
+  8. Stop the watchdog (a failure to stop does not abort), disable the button interrupt and remove its callback, then
+     `dock_wake_enter_system_off()` arms the wake sources under `irq_lock` and enters System OFF.
+- Watchdog: once a shutdown starts, `main()` stops feeding it (`power_shutdown_in_progress`) and the power-off thread feeds
+  it at each stage, so a hang before step 8 ends in a watchdog reset and never in a radio-off pendant that looks alive.
+- Wake sources: the button, always, and the charger input VIN (P1.06 through a 10k/10k divider, devicetree node
+  `vin_detect_pin` in `app.overlay`). Each is armed at the level opposite to its current one (nRF GPIO SENSE wakes at the
+  pin's level, so the level it already has would wake at once). A held button therefore wakes on release; a released
+  one wakes on press. VIN armed while on the charger wakes on unplug; armed while off the charger, it wakes on plug-in.
+  Before sleeping the SENSE field of the button pin is read back from the hardware; if it does not match what was armed,
+  the pendant reboots instead of sleeping. A VIN arm that fails (or whose SENSE does not match, or an unreadable pin) is
+  dropped and never blocks the button wake. SENSE is disabled and the latches are cleared on the pins first, so no stale
+  latch wakes it at entry. A wake boots the firmware normally (boot class 5, RESETREAS OFF); RESETREAS cannot tell the
+  button wake from the charger wake.
+- Failure policy: any failure after the radio is down (the button GPIO cannot be configured, no verified button wake, a
+  GPIO read error, System OFF not entered) ends in a cold reboot; there is no half-off state. The cause is saved before
+  the wake arming, so a soft-reset boot (class 3) that reports a non-zero byte 21 is what a power-off whose wake arming
+  failed looks like. A held button at that reboot is ignored until released, so a jammed button cannot loop it.
+- Low cell: 3 consecutive battery readings under `CONFIG_OMI_BATTERY_CRITICAL_MV` (default 3500 mV; a test image may
+  override it from the build) while not charging trigger a battery-critical shutdown (cause 2, no courtesy delays).
+  Readings come every 5 s connected and 10 s disconnected. A failed charging-pin read or a failed battery read holds the
+  count (a stale "not charging" must not authorize a shutdown); charging, or one good reading, restarts the run.
+- Power-down notice: one 8-byte notification on the telemetry characteristic `19B10004` just before the disconnect, sent
+  only to a peer subscribed to telemetry. It is best effort: the shutdown waits up to 300 ms for the notification to be
+  sent (then 50 ms so the controller puts it on air), and a failure or timeout is logged and ignored. A parser that drops
+  telemetry records shorter than 18 bytes (the v1 length) ignores it.
+
+  | Byte | Meaning |
+  |---|---|
+  | 0 | `0xF0`, the record type (never a telemetry version) |
+  | 1 | cause: 1 = requested by control opcode `0x02`, 2 = battery critical |
+  | 2-3 | battery mV, uint16 little-endian (0 = unavailable) |
+  | 4-7 | uptime seconds, uint32 little-endian |
+
+- Telemetry (version stays 2): bytes 0-19 are unchanged. When the ATT MTU is 25 or more the record is 22 bytes
+  (`power_policy_telemetry_len`); at the default MTU of 23 it stays 20 bytes, never 21.
+  - Byte 20, boot class: 0 power-on (no reset-reason bit: first power-up or a brown-out), 1 pin, 2 watchdog, 3 soft,
+    4 lockup, 5 System OFF wake, 6 other, 7 debugger. RESETREAS bits accumulate, so the classes are tested in the order
+    System OFF wake, watchdog, lockup, pin, soft, debugger, other.
+  - Byte 21, cause of the power-off before this boot: 0 none, 1 requested, 2 battery critical. It is read and cleared
+    from flash once at boot (`app_settings_take_shutdown_cause`), so every record of that boot carries it, and the next
+    boot reports 0 unless another power-off happened.
+  - Radio flags (byte 19, the 3.0.24 bit field): bit 2 = VIN sense pin reads high (charger present; read live when the
+    record is built), bit 6 = charge-status pin low (the charger IC is charging; the cached `is_charging` value, updated
+    on each edge of that pin and by the battery monitor). Bits 2 and 6 were free before; bit 7 is still free. Both stay
+    in the release image so the field shows which wake source a boot had.
+- Post-wake button handling: the press that woke the pendant, or a button held through boot, is ignored until the button has
+  been seen released once (`power_policy_button_filter`; `button_init` arms it after a System OFF wake or a button already
+  down at init), so it never counts as a tap or long press.
+- Stage A evidence (diag image `3.0.26-diag`, `dfu_images/3.0.26-diag/`, flashed over the phone relay, running at 10:00 AM ET
+  on 2026-12-15): three charger off/on cycles on telemetry radio flag bit 2 showed VIN low at 8:43:23 AM, high at 8:44:23 AM,
+  low at 8:45:33 AM, high at 8:47:23 AM, low at 8:56:17 AM and high at about 9:51 AM ET. VIN read high on the charger and
+  low off it, also when the cell was full and the charge-status bit 6 read 0, so P1.06 is the wake source. 3.0.26-diag
+  still has the 3.0.25 power-off path: never run power-off tests on it.
+- Build (2026-12-15): `dfu_images/3.0.26/app_3.0.26.signed.bin`, 254,024 bytes, SHA-256
+  `887e7006edb3eb483c152794a16c77539a1274fe7bd642e9fb3274cdb8d19007`; `./deploy_dfu.sh --dry-run` verified the MCUboot
+  hash and RSA-2048-PSS signature and the app-core reset vector. Built and validated only: not flashed, and the
+  hardware bench (design section 6) has not run.
+- Rollback: unchanged (see "Rollback" below).
+
+Guards: `./power_policy_test.sh --release dfu_images/3.0.26` (also `./link_policy_test.sh --release dfu_images/3.0.26` and
+`RELEASE_DIR=dfu_images/3.0.26 ./phy_policy_test.sh`). `power_policy_test.sh` host-compiles and runs `tests/host/test_power_policy.c` (the behavioural
+test of the decisions above) and adds static source guards (text tripwires on the wiring in `button.c`, `dock_wake.c`,
+`transport.c`, `main.c`, `omi.conf`, not behaviour proof); with `--release` it also checks the built configuration.
 
 ## Network core
 

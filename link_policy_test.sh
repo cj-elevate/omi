@@ -80,7 +80,9 @@ enable_line="$(awk -v s="$start_line" 'NR > s && /bt_enable\(NULL\)/ {print NR; 
 [[ -n "$strikes_line" && -n "$enable_line" && "$strikes_line" -lt "$enable_line" ]]
 judge "boot strike counted before bt_enable" $? "strikes=$strikes_line enable=$enable_line"
 ! grep -qE 'if \(interval > 24\)' "$TRANSPORT"; judge "old in-callback re-request replaced" $?
-grep -qE 'uint8_t payload\[TELEMETRY_PAYLOAD_SIZE\]' "$TRANSPORT"; judge "telemetry payload array sized by TELEMETRY_PAYLOAD_SIZE" $?
+grep -qE 'uint8_t payload\[POWER_TELEMETRY_LEN_BOOT\]' "$TRANSPORT"; judge "telemetry payload array sized by POWER_TELEMETRY_LEN_BOOT (3.0.26: 22 bytes at MTU >= 25)" $?
+grep -qF 'BUILD_ASSERT(TELEMETRY_PAYLOAD_SIZE == POWER_TELEMETRY_LEN_V2,' "$TRANSPORT"; judge "v2 record length pinned to power_policy.h" $?
+grep -qF 'power_policy_telemetry_len(bt_gatt_get_mtu(conn)));' "$TRANSPORT"; judge "telemetry notify length from the ATT MTU (never 21)" $?
 # the 5-minute strike work is armed on both paths (outside the safe-mode branch) and decays through the policy
 body="$(awk '/^static void link_strikes_on_boot\(void\)/,/^}/' "$TRANSPORT")"
 [[ "$(grep -c 'k_work_reschedule(&link_strikes_clear_work' <<<"$body")" == 1 && "$(tail -2 <<<"$body" | head -1)" == *'k_work_reschedule(&link_strikes_clear_work'* ]]

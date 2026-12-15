@@ -26,6 +26,7 @@
 #include "accel.h"
 #include "button.h"
 #include "config.h"
+#include "dock_wake.h"
 #include "features.h"
 #include "haptic.h"
 #include "link_policy.h"
@@ -33,6 +34,7 @@
 #ifdef CONFIG_OMI_ENABLE_MONITOR
 #include "monitor.h"
 #endif
+#include "power_policy.h"
 #include "rtc.h"
 #include "sd_card.h"
 #include "settings.h"
@@ -342,7 +344,7 @@ static struct bt_gatt_service time_sync_service = BT_GATT_SERVICE(time_sync_serv
 // --- Control Service ---
 // Accepts device management commands: reboot, power off, factory reset.
 // Opcode 0x01 (1 byte): reboot
-// Opcode 0xDE 0xAD (2 bytes): power off (legacy, matched by relay app)
+// Opcode 0x02 (1 byte): power off (System OFF; woken by the button or the charger)
 // Opcode 0x03 (1 byte): factory reset (erase app settings + reboot)
 static struct bt_uuid_128 control_service_uuid =
     BT_UUID_INIT_128(BT_UUID_128_ENCODE(0x19B10040, 0xE8F2, 0x537E, 0x4F6C, 0xD104768A1214));
@@ -358,6 +360,14 @@ static uint8_t control_pending_op;
 
 static void control_action_handler(struct k_work *work)
 {
+    /* A power-off that has started owns the pendant to the end (System OFF or a reboot of its own): a reboot or
+     * factory reset that was already queued must not run beside it. (A new write is refused for the same reason in
+     * control_write_handler: the power-off action returns at once, so control_action_work is no longer pending.) */
+    if (control_pending_op != CONTROL_OP_POWER_OFF && power_shutdown_in_progress()) {
+        LOG_WRN("Control: opcode 0x%02x dropped, a power-off is in progress", control_pending_op);
+        return;
+    }
+
     switch (control_pending_op) {
     case CONTROL_OP_REBOOT:
         LOG_INF("Control: executing reboot");
@@ -393,20 +403,17 @@ static ssize_t control_write_handler(struct bt_conn *conn,
         return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
     }
 
-    if (len == 1) {
-        op = data[0];
-    } else if (len == 2 && data[0] == 0xDE && data[1] == 0xAD) {
-        op = CONTROL_OP_POWER_OFF;
-    } else {
+    if (len != 1) {
         return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
     }
+    op = data[0];
 
     if (op < CONTROL_OP_REBOOT || op > CONTROL_OP_FACTORY_RESET) {
         return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
     }
 
-    if (k_work_delayable_is_pending(&control_action_work)) {
-        LOG_WRN("Control: command already pending, rejecting 0x%02x", op);
+    if (k_work_delayable_is_pending(&control_action_work) || power_shutdown_in_progress()) {
+        LOG_WRN("Control: command already pending or power-off in progress, rejecting 0x%02x", op);
         return BT_GATT_ERR(BT_ATT_ERR_PROCEDURE_IN_PROGRESS);
     }
 
@@ -470,6 +477,20 @@ static atomic_t last_audio_tx_uptime_ms = ATOMIC_INIT(0);
 #define TELEMETRY_PAYLOAD_SIZE 20
 #define TELEMETRY_VERSION 2
 
+/* 3.0.26 appends byte 20 (boot class, power_policy.h enum power_boot_class) and byte 21 (cause of the
+ * power-off before this boot, enum power_cause) when the ATT MTU allows 22 bytes; the version stays 2
+ * and a default-MTU client keeps the exact 20-byte record (power_policy_telemetry_len). */
+BUILD_ASSERT(TELEMETRY_PAYLOAD_SIZE == POWER_TELEMETRY_LEN_V2, "v2 record length");
+
+static uint8_t telemetry_boot_class;
+static uint8_t telemetry_last_shutdown_cause;
+
+void transport_set_boot_cause(uint8_t boot_class, uint8_t last_shutdown_cause)
+{
+    telemetry_boot_class = boot_class;
+    telemetry_last_shutdown_cause = last_shutdown_cause;
+}
+
 #define TELEMETRY_FLAG_AAD_ASLEEP   (1 << 0)
 #define TELEMETRY_FLAG_CONNECTED    (1 << 1)
 #define TELEMETRY_FLAG_AUDIO_ACTIVE (1 << 2)
@@ -499,7 +520,7 @@ static void send_telemetry(struct bt_conn *conn)
         return;
     }
 
-    uint8_t payload[TELEMETRY_PAYLOAD_SIZE];
+    uint8_t payload[POWER_TELEMETRY_LEN_BOOT];
     uint8_t flags = 0;
 
     if (mic_in_aad_sleep()) {
@@ -543,11 +564,20 @@ static void send_telemetry(struct bt_conn *conn)
     if (atomic_get(&link_strikes_unsaved)) {
         radio_flags |= LINK_RADIO_FLAG_STRIKES_UNSAVED;
     }
+    if (dock_wake_vin_read() > 0) {
+        radio_flags |= LINK_RADIO_FLAG_VIN_HIGH;
+    }
+    if (is_charging) {
+        radio_flags |= LINK_RADIO_FLAG_CHARGING;
+    }
     link_policy_pack_radio(&payload[18], (radio_flags & LINK_RADIO_FLAG_TX_POWER_READ) != 0,
                            (int8_t)atomic_get(&link_tx_power_dbm), radio_flags);
 
-    int err = bt_gatt_notify(conn, &audio_service.attrs[TELEMETRY_ATTR_INDEX],
-                             payload, TELEMETRY_PAYLOAD_SIZE);
+    payload[TELEMETRY_PAYLOAD_SIZE] = telemetry_boot_class;
+    payload[TELEMETRY_PAYLOAD_SIZE + 1] = telemetry_last_shutdown_cause;
+
+    int err = bt_gatt_notify(conn, &audio_service.attrs[TELEMETRY_ATTR_INDEX], payload,
+                             power_policy_telemetry_len(bt_gatt_get_mtu(conn)));
     if (err) {
         LOG_DBG("telemetry notify failed (err %d)", err);
     }
@@ -778,8 +808,13 @@ static void exchange_func(struct bt_conn *conn, uint8_t att_err, struct bt_gatt_
 #ifdef CONFIG_OMI_ENABLE_BATTERY
 #define BATTERY_REFRESH_INTERVAL_CONNECTED 5000     // 5 seconds
 #define BATTERY_REFRESH_INTERVAL_DISCONNECTED 10000 // 10 seconds
-#define CONFIG_OMI_BATTERY_CRITICAL_MV 3500         // mV
+#ifndef CONFIG_OMI_BATTERY_CRITICAL_MV
+#define CONFIG_OMI_BATTERY_CRITICAL_MV 3500 // mV; a test image may override it from the build
+#endif
 uint8_t battery_percentage = 0;
+/* Consecutive low readings while not charging (power_policy_low_cell_step): one noisy reading never
+ * powers the pendant off. Only the battery work (system workqueue) touches it. */
+static uint8_t low_cell_count;
 static int8_t charging_status_last_notified = -1;
 void broadcast_battery_level(struct k_work *work_item);
 
@@ -837,9 +872,10 @@ void broadcast_battery_level(struct k_work *work_item)
                 LOG_ERR("Error updating battery level: %d", err);
             }
         }
-        if (battery_millivolt < CONFIG_OMI_BATTERY_CRITICAL_MV) {
+        if (power_policy_low_cell_step(&low_cell_count, battery_millivolt, CONFIG_OMI_BATTERY_CRITICAL_MV,
+                                       is_charging, chg_err == 0)) {
             LOG_WRN("Battery critical level reached (%d mV). Initiating shutdown.", battery_millivolt);
-            turnoff_all();
+            turnoff_critical();
         }
     } else {
         LOG_ERR("Failed to read battery level");
@@ -1316,12 +1352,18 @@ static const struct bt_gatt_authorization_cb link_authorization_cb = {
 BUILD_ASSERT(IS_ENABLED(CONFIG_BT_GATT_AUTHORIZATION_CUSTOM),
              "link safe mode refuses GAP PPCP reads through the GATT authorization callback");
 
+/* The count read from flash before this boot's increment, and whether the 5 minute clear has saved:
+ * what a deliberate power-off needs to take this boot's strike back (transport_restore_boot_strikes). */
+static uint8_t link_strikes_boot_stored;
+static atomic_t link_strikes_cleared = ATOMIC_INIT(0);
+
 /* Count this boot as a strike before Bluetooth starts; at the limit run in link safe mode. */
 static void link_strikes_on_boot(void)
 {
     uint8_t stored = app_settings_get_link_strikes(CONFIG_BT_DIS_FW_REV_STR);
     uint8_t next;
 
+    link_strikes_boot_stored = stored;
     link_safe_mode = link_policy_boot_strikes(stored, &next);
     if (link_safe_mode) {
         LOG_WRN("Link safe mode: %u boots of %s ended within %d s; using the 3.0.23 link behaviour",
@@ -1350,7 +1392,25 @@ static void link_strikes_clear_work_handler(struct k_work *work)
     if (link_strikes_save(keep) != 0) {
         return;
     }
+    atomic_set(&link_strikes_cleared, 1);
     LOG_INF("Link strikes set to %u after %d s uptime", keep, LINK_POLICY_STRIKE_CLEAR_MS / 1000);
+}
+
+void transport_restore_boot_strikes(void)
+{
+    struct k_work_sync sync;
+    uint8_t restore;
+
+    /* Stop a clear that is about to run (and wait for one that is running) so it cannot overwrite the
+     * restored count afterwards. */
+    (void)k_work_cancel_delayable_sync(&link_strikes_clear_work, &sync);
+
+    if (power_policy_strikes_to_restore(atomic_get(&link_strikes_cleared) != 0, link_safe_mode,
+                                        link_strikes_boot_stored, &restore)) {
+        if (link_strikes_save(restore) != 0) {
+            LOG_WRN("Boot strike not restored before power-off");
+        }
+    }
 }
 
 static void update_phy(struct bt_conn *conn)
@@ -1808,6 +1868,67 @@ void pusher(void)
             }
         }
     }
+}
+
+static K_SEM_DEFINE(power_notice_sent_sem, 0, 1);
+
+static void power_notice_sent(struct bt_conn *conn, void *user_data)
+{
+    ARG_UNUSED(conn);
+    ARG_UNUSED(user_data);
+
+    k_sem_give(&power_notice_sent_sem);
+}
+
+/* Sends the notice on one connection. bt_conn_foreach() takes its own reference on the connection before it calls
+ * this and drops it after, so nothing here reads current_connection (a disconnect on the BT RX thread can clear
+ * that pointer at any time). The notice, its parameters and the semaphore are static: this runs once, from the one
+ * power-off thread, and the data outlives the call whatever the stack does with it on the timeout path. */
+static void power_notice_to_conn(struct bt_conn *conn, void *data)
+{
+    static uint8_t notice[POWER_NOTICE_LEN];
+    static struct bt_gatt_notify_params params;
+    enum power_cause cause = *(const enum power_cause *)data;
+    struct bt_conn_info info;
+    uint16_t battery_mv = 0;
+
+    if (bt_conn_get_info(conn, &info) != 0 || info.state != BT_CONN_STATE_CONNECTED) {
+        return;
+    }
+    if (!bt_gatt_is_subscribed(conn, &audio_service.attrs[TELEMETRY_ATTR_INDEX], BT_GATT_CCC_NOTIFY)) {
+        return;
+    }
+
+#ifdef CONFIG_OMI_ENABLE_BATTERY
+    if (battery_get_millivolt(&battery_mv) != 0) {
+        battery_mv = 0;
+    }
+#endif
+    power_policy_encode_notice(notice, cause, battery_mv, (uint32_t)(k_uptime_get() / 1000));
+
+    params.attr = &audio_service.attrs[TELEMETRY_ATTR_INDEX];
+    params.data = notice;
+    params.len = sizeof(notice);
+    params.func = power_notice_sent;
+    params.user_data = NULL;
+
+    k_sem_reset(&power_notice_sent_sem);
+    int err = bt_gatt_notify_cb(conn, &params);
+    if (err) {
+        LOG_WRN("Power-down notice not sent (err %d)", err);
+    } else if (k_sem_take(&power_notice_sent_sem, K_MSEC(300)) == 0) {
+        k_msleep(50); /* let the controller put it on air before the disconnect */
+    } else {
+        LOG_WRN("Power-down notice not confirmed in time");
+    }
+}
+
+/* Best effort: one 8-byte record on the telemetry characteristic (power_policy.h) so the phone knows the
+ * link ends on purpose. Only a subscribed peer gets it; a failure never stops the shutdown. Runs on the
+ * power-off thread; the completion callback runs on the system workqueue, which is not blocked here. */
+void transport_send_power_down_notice(enum power_cause cause)
+{
+    bt_conn_foreach(BT_CONN_TYPE_LE, power_notice_to_conn, &cause);
 }
 
 int transport_off()

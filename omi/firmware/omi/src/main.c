@@ -38,14 +38,30 @@ bool is_charging = false;
 bool is_off = false;
 bool blink_toggle = false;
 
-static void print_reset_reason(void)
+/* power_policy.h classifies the RESETREAS snapshot with its own copies of these bit positions. */
+BUILD_ASSERT(POWER_RESETREAS_RESETPIN == NRF_RESET_RESETREAS_RESETPIN_MASK, "RESETREAS RESETPIN");
+BUILD_ASSERT(POWER_RESETREAS_DOG0 == NRF_RESET_RESETREAS_DOG0_MASK, "RESETREAS DOG0");
+BUILD_ASSERT(POWER_RESETREAS_SREQ == NRF_RESET_RESETREAS_SREQ_MASK, "RESETREAS SREQ");
+BUILD_ASSERT(POWER_RESETREAS_LOCKUP == NRF_RESET_RESETREAS_LOCKUP_MASK, "RESETREAS LOCKUP");
+BUILD_ASSERT(POWER_RESETREAS_OFF == NRF_RESET_RESETREAS_OFF_MASK, "RESETREAS OFF");
+BUILD_ASSERT(POWER_RESETREAS_DOG1 == NRF_RESET_RESETREAS_DOG1_MASK, "RESETREAS DOG1");
+BUILD_ASSERT(POWER_RESETREAS_CTRLAP == NRF_RESET_RESETREAS_CTRLAP_MASK, "RESETREAS CTRLAP");
+
+/* Prints and clears the reset reason; returns its power_policy.h boot class. */
+static enum power_boot_class print_reset_reason(void)
 {
     uint32_t reas;
 
     reas = nrf_reset_resetreas_get(NRF_RESET);
     nrf_reset_resetreas_clear(NRF_RESET, reas);
 
-    if (reas & NRF_RESET_RESETREAS_DOG0_MASK) {
+    enum power_boot_class boot = power_policy_boot_class(reas);
+
+    printk("Boot class %d\n", (int)boot);
+
+    if (reas & NRF_RESET_RESETREAS_OFF_MASK) {
+        printk("Wake up from System OFF (button or charger)\n");
+    } else if (reas & NRF_RESET_RESETREAS_DOG0_MASK) {
         printk("Reset by WATCHDOG\n");
     } else if (reas & NRF_RESET_RESETREAS_NFC_MASK) {
         printk("Wake up by NFC field detect\n");
@@ -60,6 +76,8 @@ static void print_reset_reason(void)
     } else {
         printk("Power-on-reset\n");
     }
+
+    return boot;
 }
 
 static void codec_handler(uint8_t *data, size_t len)
@@ -191,7 +209,7 @@ int main(void)
     printk("Starting omi ...\n");
 
     // print reset reason at startup
-    print_reset_reason();
+    enum power_boot_class boot_class = print_reset_reason();
 
     // Initialize watchdog first to catch any early freezes
     ret = watchdog_init();
@@ -239,6 +257,10 @@ int main(void)
         LOG_ERR("Failed to initialize settings (err %d)", setting_ret);
     }
 
+    // Why the last power-off happened (cleared on read), and how this boot started: both go out in telemetry
+    uint8_t last_shutdown_cause = app_settings_take_shutdown_cause();
+    transport_set_boot_cause((uint8_t) boot_class, last_shutdown_cause);
+
     // Initialize RTC from saved epoch
     init_rtc();
     if (!rtc_is_valid()) {
@@ -281,6 +303,7 @@ int main(void)
 
     // Initialize button
 #ifdef CONFIG_OMI_ENABLE_BUTTON
+    button_set_boot_class(boot_class);
     ret = button_init();
     if (ret) {
         LOG_ERR("Failed to initialize Button (err %d)", ret);
@@ -350,7 +373,10 @@ int main(void)
     LOG_INF("Device initialized successfully\n");
 
     while (1) {
-        watchdog_feed();
+        // Once a power-off starts, its thread feeds the watchdog; a hung shutdown then ends in a reboot
+        if (!power_shutdown_in_progress()) {
+            watchdog_feed();
+        }
 #ifdef CONFIG_OMI_ENABLE_MONITOR
         monitor_log_metrics();
 #endif

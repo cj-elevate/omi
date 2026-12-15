@@ -10,12 +10,17 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/pm/device_runtime.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/poweroff.h>
+#include <zephyr/sys/reboot.h>
 
+#include "dock_wake.h"
 #include "haptic.h"
 #include "imu.h"
 #include "led.h"
 #include "mic.h"
+#include "power_policy.h"
+#include "settings.h"
 #include "speaker.h"
 #include "transport.h"
 #include "wdog_facade.h"
@@ -66,6 +71,11 @@ static const struct device *const buttons = DEVICE_DT_GET(DT_ALIAS(buttons));
 static const struct gpio_dt_spec usr_btn = GPIO_DT_SPEC_GET_OR(DT_NODELABEL(usr_btn), gpios, {0});
 
 static bool was_pressed = false;
+
+/* The press that woke the pendant (or a button held through boot) is not a gesture: ignored until the
+ * button has been seen released once (power_policy_button_filter). Set in button_init(). */
+static enum power_boot_class boot_class = POWER_BOOT_POWER_ON;
+static bool button_ignoring;
 
 // Using GPIO callback due to the lower priority of the input subsystem vs. storage.c's thread that prevents the
 // callback from working properly.
@@ -170,6 +180,16 @@ static u_int8_t btn_last_event = BUTTON_EVENT_NONE;
 
 void check_button_level(struct k_work *work_item)
 {
+    /* A power-off owns the button pin from here on (it removes the callback and arms the wake). */
+    if (power_shutdown_in_progress()) {
+        return;
+    }
+
+    if (button_ignoring) {
+        (void)power_policy_button_filter(&button_ignoring, gpio_pin_get_dt(&usr_btn) == 1);
+        was_pressed = false;
+    }
+
     current_time = current_time + 1;
 
     u_int8_t btn_state = was_pressed ? BUTTON_PRESSED : BUTTON_RELEASED;
@@ -326,7 +346,17 @@ int button_init()
         return ret;
     }
 
+    button_ignoring = power_policy_button_ignore_at_boot(boot_class, gpio_pin_get_dt(&usr_btn) == 1);
+    if (button_ignoring) {
+        LOG_INF("Button held or woke the pendant: ignored until released");
+    }
+
     return 0;
+}
+
+void button_set_boot_class(enum power_boot_class boot)
+{
+    boot_class = boot;
 }
 
 void activate_button_work()
@@ -344,27 +374,94 @@ FSM_STATE_T get_current_button_state()
     return current_button_state;
 }
 
-void turnoff_all()
+/*
+ * Power-off runs on its own thread, never on the system workqueue: it sleeps for seconds, waits for a
+ * notification-complete callback that the Bluetooth stack delivers from the system workqueue, and may
+ * wait up to 60 s for a held button to be released. Callers (the control characteristic, the battery
+ * monitor) only post a request and return.
+ *
+ * Once a shutdown starts, main() stops feeding the watchdog (power_shutdown_in_progress()) and this
+ * thread feeds it at every step, so a hang or fault anywhere in the sequence ends in a watchdog reset
+ * (the pendant reboots) and never in a radio-off zombie that still looks alive.
+ */
+#define POWER_OFF_STACK_SIZE 4096
+
+static atomic_t shutting_down;
+static bool shutdown_critical;
+static enum power_cause shutdown_cause;
+static K_SEM_DEFINE(power_off_sem, 0, 1);
+
+bool power_shutdown_in_progress(void)
+{
+    return atomic_get(&shutting_down) != 0;
+}
+
+static void power_off_request(bool critical, enum power_cause cause)
+{
+    /* One shutdown at a time; the first request wins. */
+    if (!atomic_cas(&shutting_down, 0, 1)) {
+        return;
+    }
+    shutdown_critical = critical;
+    shutdown_cause = cause;
+    k_sem_give(&power_off_sem);
+}
+
+void turnoff_all(void)
+{
+    power_off_request(false, POWER_CAUSE_REQUESTED);
+}
+
+void turnoff_critical(void)
+{
+    power_off_request(true, POWER_CAUSE_BATTERY_CRITICAL);
+}
+
+/* A power-off that fails this late cannot be rolled back (the radio, mic and SD are already down), and
+ * entering System OFF without a verified wake source could leave a pendant no press can restart. Reboot:
+ * the pendant comes back fully working. A held button at the reboot is ignored until released
+ * (button_init), so a jammed button cannot loop this path. */
+static FUNC_NORETURN void power_off_abort_reboot(void)
+{
+    LOG_ERR("Power-off could not complete; rebooting");
+    k_msleep(50);
+    sys_reboot(SYS_REBOOT_COLD);
+}
+
+static void shutdown_device(bool critical, enum power_cause cause)
 {
     int rc;
 
-    // Immediate feedback: LED off and haptic
-    led_off();
-    // Set is_off immediately so set_led_state() keeps LEDs off
+    /* LEDs off now, and set_led_state() keeps them off. */
     is_off = true;
+    watchdog_feed();
+    (void)k_work_cancel_delayable(&button_work);
+    led_off();
 
 #ifdef CONFIG_OMI_ENABLE_HAPTIC
-    play_haptic_milli(100);
-    k_msleep(300);
+    if (!critical) {
+        play_haptic_milli(100);
+        k_msleep(300);
+    }
     haptic_off();
 #endif
 
-    // Delays for stability
-    k_msleep(1000);
+    /* A flat cell skips the courtesy delays. */
+    if (!critical) {
+        k_msleep(1000);
+    }
+    watchdog_feed();
 
-    // // Enter the low power mode
+    /* A deliberate power-off is not a crash: take this boot's strike back, and tell the phone why the
+     * link is about to end. Both are best effort and bounded. */
+    transport_restore_boot_strikes();
+    transport_send_power_down_notice(cause);
+    watchdog_feed();
+
+    // Enter the low power mode
     transport_off();
     k_msleep(300);
+    watchdog_feed();
 
     // Always turn off microphone
     mic_off();
@@ -381,11 +478,13 @@ void turnoff_all()
     accel_off();
     k_msleep(100);
 #endif
+    watchdog_feed();
 
     if (is_sd_on()) {
         app_sd_off();
     }
     k_msleep(300);
+    watchdog_feed();
 
     // Put the buttons device to sleep if button is enabled
 #ifdef CONFIG_OMI_ENABLE_BUTTON
@@ -398,35 +497,64 @@ void turnoff_all()
     NRF_USBD->INTENCLR = 0xFFFFFFFF;
 #endif
 
-    // Log system power off
     LOG_INF("System powering off");
 
-    // Configure usr_btn as input with interrupt to allow wake-up
     rc = gpio_pin_configure_dt(&usr_btn, GPIO_INPUT);
     if (rc < 0) {
         LOG_ERR("Could not configure usr_btn GPIO (%d)", rc);
-        return;
+        power_off_abort_reboot();
     }
 
-    rc = gpio_pin_interrupt_configure_dt(&usr_btn, GPIO_INT_LEVEL_LOW);
-    if (rc < 0) {
-        LOG_ERR("Could not configure usr_btn GPIO interrupt (%d)", rc);
-        return;
+    /* Give a held button time to be released. A button still down at the end of the wait is handled by
+     * the arming step (it wakes on release instead), so a stuck button cannot hold the shutdown. */
+    for (int waited = 0; power_policy_release_wait_continue(gpio_pin_get_dt(&usr_btn) > 0, waited);
+         waited += POWER_RELEASE_POLL_MS) {
+        watchdog_feed();
+        k_msleep(POWER_RELEASE_POLL_MS);
     }
-    rc = watchdog_deinit();
-    if (rc < 0) {
-        LOG_ERR("Failed to deinitialize watchdog (%d)", rc);
-        return;
-    }
+    watchdog_feed();
 
     /* Persist an IMU timestamp base so we can estimate time across system_off. */
-    lsm6dsl_time_prepare_for_system_off();
-    k_msleep(1000);
-    LOG_INF("Entering system off; press usr_btn to restart");
+    if (!critical) {
+        lsm6dsl_time_prepare_for_system_off();
+        k_msleep(1000);
+    }
+    watchdog_feed();
 
-    // Power off the system using sys_poweroff
-    sys_poweroff();
+    /* Record why, for the next boot's telemetry (best effort: a failed write must not stop the power-off). */
+    (void)app_settings_save_shutdown_cause((uint8_t)cause);
+
+    /* The watchdog stops last. A stop failure does not abort: System OFF powers the watchdog down. */
+    rc = watchdog_deinit();
+    if (rc < 0) {
+        LOG_WRN("Watchdog cannot stop (%d); proceeding to System OFF", rc);
+    }
+
+    /* Arm the wake as the very last step. The runtime callback and interrupt go first; a level interrupt
+     * keeps firing while its level holds, and armed before the sleeps above (3.0.25) a press in that window
+     * starved this path. Whatever happens next, interrupts stay masked until the wake or a reboot. */
+    (void)gpio_pin_interrupt_configure_dt(&usr_btn, GPIO_INT_DISABLE);
+    (void)gpio_remove_callback(usr_btn.port, &button_cb_data);
+    LOG_INF("Entering system off; press usr_btn or change the charger to restart");
+
+    rc = dock_wake_enter_system_off();
+
+    /* Reached only when no verified wake source could be armed (or System OFF did not happen). */
+    LOG_ERR("Could not arm a verified System OFF wake (%d)", rc);
+    power_off_abort_reboot();
 }
+
+static void power_off_thread(void *p1, void *p2, void *p3)
+{
+    ARG_UNUSED(p1);
+    ARG_UNUSED(p2);
+    ARG_UNUSED(p3);
+
+    k_sem_take(&power_off_sem, K_FOREVER);
+    shutdown_device(shutdown_critical, shutdown_cause);
+}
+
+K_THREAD_DEFINE(power_off_tid, POWER_OFF_STACK_SIZE, power_off_thread, NULL, NULL, NULL, K_PRIO_PREEMPT(8), 0, 0);
 
 void force_button_state(FSM_STATE_T state)
 {

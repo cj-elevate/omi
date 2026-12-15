@@ -1,0 +1,15 @@
+/*
+ * App-only devicetree additions. Kept out of the shared board DTS so MCUboot's DTS stays unchanged.
+ *
+ * vin_detect_pin: the 5 V charger input through a 10k/10k divider (R39/R38) into P1.06. No internal
+ * pull: the divider sets the idle level (a ~13k internal pull in parallel with the bottom 10k would
+ * hold the node near 1.8 V with a 5 V charger, below VIH). Read by telemetry (radio flag bit 2) and,
+ * once proven on the hardware (3.0.26-diag), armed as a System OFF wake source (dock_wake.c).
+ */
+/ {
+    vin_detect_pin: vin_detect_pin {
+        compatible = "nordic,gpio-pins";
+        gpios = <&gpio1 6 GPIO_ACTIVE_HIGH>;
+        status = "okay";
+    };
+};

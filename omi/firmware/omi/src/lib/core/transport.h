@@ -3,6 +3,8 @@
 
 #include <zephyr/drivers/sensor.h>
 #include <zephyr/kernel.h>
+
+#include "power_policy.h"
 #ifdef CONFIG_OMI_ENABLE_BATTERY
 extern uint8_t battery_percentage;
 #endif
@@ -21,6 +23,28 @@ int transport_start();
  * @return 0 if successful, negative errno code if error
  */
 int transport_off();
+
+/**
+ * @brief Record how this boot started, for the telemetry record (bytes 20 and 21).
+ *
+ * @param boot_class enum power_boot_class of the reset reason
+ * @param last_shutdown_cause enum power_cause of the power-off before this boot (0 = none)
+ */
+void transport_set_boot_cause(uint8_t boot_class, uint8_t last_shutdown_cause);
+
+/**
+ * @brief Tell a subscribed phone the link ends on purpose (8-byte notice on the telemetry
+ *        characteristic). Best effort and bounded (about 350 ms); returns when sent, not subscribed or failed.
+ *
+ * @param cause enum power_cause (power_policy.h)
+ */
+void transport_send_power_down_notice(enum power_cause cause);
+
+/**
+ * @brief Before a deliberate power-off, write this boot's strike count back to what it was before the
+ *        boot (a power-off is not a crash). Skipped once the 5 minute clear ran and in safe mode.
+ */
+void transport_restore_boot_strikes(void);
 
 /**
  * @brief Broadcast audio packets over BLE
