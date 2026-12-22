@@ -1,7 +1,7 @@
 ---
 type: reference
 project: omi-firmware
-updated: 2026-12-15
+updated: 2026-12-22
 ---
 
 # Pendant fleet inventory
@@ -17,17 +17,17 @@ remotely. 3.0.22 is the first build with a unique string.
 
 | Device | MAC | Pre-F1 version (live) | Pre-F1 app build | Post-F1 version | F1 DFU record(s) |
 |---|---|---|---|---|---|
-| (retired) | C2:F5:BE:21:77:D4 | dead since ~2026-09 (operator, 2026-09-27); not part of the fleet | unknown | not DFU'd (dead) | none |
-| Pendant | EB:D8:FA:1D:DF:0F | 3.0.21 (relay health_snapshot, 2026-09-27 01:06 AM ET) | most likely 2026-09-21 (last app DFU); not provable remotely | 3.0.22 (relay health_snapshot 03:44:08, runner-verified 03:44:19 AM ET, 2026-09-27) | voice-gateway `data/dfu/ce7febc796b5c8e5` complete (app core, 250496 B, signed sha256 b0bae1df..., 03:43:04-03:43:27 AM ET) |
+| (retired) | `retired-pendant-address` | dead since ~2026-09 (operator, 2026-09-27); not part of the fleet | unknown | not DFU'd (dead) | none |
+| Pendant | `pendant-address` | 3.0.21 (relay health_snapshot, 2026-09-27 01:06 AM ET) | most likely 2026-09-21 (last app DFU); not provable remotely | 3.0.22 (relay health_snapshot 03:44:08, runner-verified 03:44:19 AM ET, 2026-09-27) | voice-gateway `data/dfu/ce7febc796b5c8e5` complete (app core, 250496 B, signed sha256 b0bae1df..., 03:43:04-03:43:27 AM ET) |
 
 Net core: never updated OTA by this project (see "Network core" below). Whatever
-network-core image the pendant shipped or was last flashed with over J-Link is still running.
+network-core image the pendant shipped or was last flashed with over J-Link is still running. Pendant Bluetooth addresses are left out on purpose because this repo is public; the live address is in the voice-gateway configuration.
 
 ### F1 DFU run (2026-09-27)
 
-- The fleet is one pendant. The operator confirmed C2:F5:BE:21:77:D4 has been dead since ~2026-09. It stays in the
+- The fleet is one pendant. The operator confirmed `retired-pendant-address` has been dead since ~2026-09. It stays in the
   relay and gateway MAC lists as leftover config, since it may be recoverable over J-Link.
-- The DFU of EB:D8:FA:1D:DF:0F was started on operator instruction at 03:30 AM ET. The -85 dBm / 60 s link gate was
+- The DFU of `pendant-address` was started on operator instruction at 03:30 AM ET. The -85 dBm / 60 s link gate was
   relaxed to -100 dBm / one snapshot interval, and it passed at -97 dBm. Every other pre-check held inside the phone
   deploy lock: target MAC connected, 3.0.21 running, `dfu_state=idle`, snapshot age <= 45 s, same relay session as
   the gate, battery 44 %. RSSI immediately before the upload was -97..-100 dBm. The DFU path records no RSSI.
@@ -53,7 +53,7 @@ network-core image the pendant shipped or was last flashed with over J-Link is s
 
 ### 3.0.23 DFU (2026-10-06)
 
-- EB:D8:FA:1D:DF:0F now runs 3.0.23 (see "PHY policy (3.0.23)"). Started at 05:12:58 AM ET in an operator
+- `pendant-address` now runs 3.0.23 (see "PHY policy (3.0.23)"). Started at 05:12:58 AM ET in an operator
   idle window (no speech since 04:55, mic in AAD sleep) at -94 dBm, battery 41 %, `dfu_state=idle`, under a
   10-minute gateway `pendant` maintenance lease. The pre-DFU consult said not to flash while the operator was
   actively using the pendant.
